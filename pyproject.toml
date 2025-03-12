@@ -18,6 +18,7 @@ dependencies = [
     "requests>=2.31.0",
     "google-cloud-texttospeech>=2.14.1",
     "pyright>=1.1.396",
+    "dragonmapper>=0.3.0",
 ]
 
 [project.scripts]
@@ -42,6 +43,16 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 warn_return_any = true
 warn_unreachable = true
+mypy_path = ["langki/stubs"]
+
+[tool.pyright]
+include = ["langki"]
+exclude = ["**/__pycache__", "**/.git"]
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+reportGeneralTypeIssues = false
+typeCheckingMode = "basic"
 
 [tool.black]
 line-length = 100

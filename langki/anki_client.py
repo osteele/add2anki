@@ -1,7 +1,7 @@
 """Client for interacting with the Anki Connect API."""
 
 import json
-from typing import Any, Tuple
+from typing import Any, Dict, List, Tuple
 
 import requests
 from rich.console import Console
@@ -165,3 +165,21 @@ class AnkiClient:
                         "Please start Anki and make sure the AnkiConnect plugin is installed.",
                     )
             return False, f"Error connecting to AnkiConnect: {e}"
+
+    def get_model_field_names(self, model_name: str) -> List[str]:
+        """Get the field names for a model.
+
+        Args:
+            model_name: The name of the model (note type)
+
+        Returns:
+            List of field names
+
+        Raises:
+            AnkiConnectError: If there is an error getting the model fields
+        """
+        try:
+            model_info = self._request("modelFieldNames", modelName=model_name)
+            return model_info
+        except Exception as e:
+            raise AnkiConnectError(f"Failed to get model field names: {e}")

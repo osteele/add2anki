@@ -101,7 +101,13 @@ def test_main_with_sentences() -> None:
                 # Looking at the CLI implementation, if all arguments have no spaces,
                 # they are joined together into a single sentence, and 'conversational' is the default style
                 mock_process_sentence.assert_called_once_with(
+<<<<<<< ours
                     "Hello world", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False, False
+||||||| ancestor
+                    "Helloworld", "Smalltalk", mock_anki_client, "google-translate", "conversational"
+=======
+                    "Helloworld", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False
+>>>>>>> theirs
                 )
 
 
@@ -129,8 +135,20 @@ def test_main_with_file() -> None:
                     # Check that process_sentence was called for each line in the file
                     assert mock_process_sentence.call_count == 2
                     mock_process_sentence.assert_any_call(
+<<<<<<< ours
                         "Hello", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False, False
+||||||| ancestor
+                        "Hello", "Smalltalk", mock_anki_client, "google-translate", "conversational"
+=======
+                        "Hello", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False
+>>>>>>> theirs
                     )
                     mock_process_sentence.assert_any_call(
+<<<<<<< ours
                         "World", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False, False
+||||||| ancestor
+                        "World", "Smalltalk", mock_anki_client, "google-translate", "conversational"
+=======
+                        "World", "Smalltalk", mock_anki_client, "google-translate", "conversational", False, False
+>>>>>>> theirs
                     )

@@ -129,6 +129,7 @@ This project relies on several excellent libraries:
 - [rich](https://github.com/Textualize/rich) for beautiful text formatting
 - [pydantic](https://github.com/samuelcolvin/pydantic) for robust data validation
 - [requests](https://github.com/psf/requests) for making HTTP requests
+- [dragonmapper](https://github.com/tsroten/dragonmapper) provides identification and conversion functions for Chinese text processing.
 
 Services:
 - [openai](https://github.com/openai/openai-python) for transcription and translation

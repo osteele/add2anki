@@ -2,7 +2,7 @@
 
 import logging
 import os
-from typing import Optional, Tuple, cast
+from typing import List, Optional, Tuple, cast
 
 import click
 from rich.console import Console
@@ -11,11 +11,11 @@ from rich.prompt import Prompt
 
 from langki.anki_client import AnkiClient
 from langki.audio import AudioGenerationService, create_audio_service
-from langki.exceptions import LangkiError
+from langki.exceptions import AnkiConnectError, LangkiError
+from langki.tone_utils import generate_colored_hanzi
 from langki.translation import StyleType, TranslationService
 
 console = Console()
-
 
 def check_environment(audio_provider: str) -> Tuple[bool, str]:
     """Check if all required environment variables are set.
@@ -76,7 +76,7 @@ def process_sentence(
     audio_service: AudioGenerationService = create_audio_service(provider=audio_provider)
     audio_path = audio_service.generate_audio_file(translation.hanzi)
 
-    # Add to Anki
+    # Check if note type exists
     note_type = "Chinese English -> Hanzi"
 
     # Prepare fields for the note
@@ -86,10 +86,34 @@ def process_sentence(
         "English": translation.english,
     }
 
+    # Generate colored Hanzi for the Color field if it exists in the note type
+    try:
+        # Generate colored Hanzi regardless of whether the field exists
+        colored_hanzi = generate_colored_hanzi(translation.hanzi, translation.pinyin)
+
+        # Check if we got valid colored Hanzi
+        if colored_hanzi is None:
+            if verbose:
+                console.print("[bold yellow]Warning: Couldn't generate colored Hanzi. Syllable-to-character mapping failed.[/bold yellow]")
+        else:
+            # Get model field names to check if "Color" field exists
+            model_fields: List[str] = anki_client.get_model_field_names(note_type)
+            if "Color" in model_fields:
+                if verbose:
+                    console.print("[bold blue]Adding colored Hanzi to the Color field[/bold blue]")
+                fields["Color"] = colored_hanzi
+    except AnkiConnectError as e:
+        if verbose or debug:
+            console.print(f"[bold yellow]Warning: Couldn't check for Color field: {e}[/bold yellow]")
+    except Exception as e:
+        if verbose or debug:
+            console.print(f"[bold yellow]Warning: Couldn't add colored Hanzi: {e}[/bold yellow]")
+
     if dry_run:
         console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
         return
 
+    # Add to Anki
     console.print(f"[bold blue]Adding to Anki deck:[/bold blue] {deck_name}")
     note_id = anki_client.add_note(
         deck_name=deck_name,
@@ -241,6 +265,7 @@ def main(
             except LangkiError as e:
                 console.print(f"[bold red]Error processing '{joined_sentence}':[/bold red] {e}")
         else:
+            # Process each argument as a separate sentence
             for sentence in sentences:
                 try:
                     process_sentence(sentence, deck, anki_client, audio_provider, style_type, dry_run, verbose, debug)
@@ -249,32 +274,17 @@ def main(
         return
 
     # Interactive mode
-    console.print(
-        Panel(
-            "[bold]Welcome to langki![/bold]\n\n"
-            "Enter English sentences to add to your Anki deck.\n"
-            "Press Ctrl+C or type 'exit' to quit.",
-            title="Interactive Mode",
-            border_style="blue",
-        )
-    )
-
-    if dry_run:
-        console.print("[bold yellow]Running in dry-run mode (no changes will be made to Anki)[/bold yellow]")
-
-    while True:
-        try:
-            sentence = Prompt.ask("\n[bold blue]Enter an English sentence[/bold blue]")
-            if sentence.lower() in ("exit", "quit"):
-                break
+    console.print(Panel.fit("Enter sentences to add to Anki. Press Ctrl+C to exit."))
+    try:
+        while True:
+            sentence = Prompt.ask("[bold blue]Enter a sentence[/bold blue]")
             if sentence.strip():
                 try:
                     process_sentence(sentence, deck, anki_client, audio_provider, style_type, dry_run, verbose, debug)
                 except LangkiError as e:
-                    console.print(f"[bold red]Error:[/bold red] {e}")
-        except KeyboardInterrupt:
-            console.print("\n[bold blue]Exiting...[/bold blue]")
-            break
+                    console.print(f"[bold red]Error processing '{sentence}':[/bold red] {e}")
+    except KeyboardInterrupt:
+        console.print("\n[bold green]Goodbye![/bold green]")
 
 
 if __name__ == "__main__":
