@@ -15,6 +15,7 @@ dependencies = [
     "requests>=2.31.0",
     "fast-langdetect>=0.3.1",
     "contextual-langdetect==0.1.1",
+    "textual>=3.1.0",
 ]
 
 [project.urls]
@@ -28,7 +29,13 @@ Changelog = "https://github.com/osteele/add2anki/blob/main/CHANGELOG.md"
 add2anki = "add2anki.cli:main"
 
 [dependency-groups]
-dev = ["ruff>=0.11.2", "pyright>=1.1.397", "pytest>=8.3.5", "pre-commit>=4.2.0"]
+dev = [
+    "ruff>=0.11.2",
+ "pyright>=1.1.397",
+ "pytest>=8.3.5",
+ "pre-commit>=4.2.0",
+ "pytest-asyncio>=0.26.0",
+]
 
 [tool.ruff]
 line-length = 120
@@ -75,3 +82,10 @@ include = [
     "justfile",
     "uv.lock",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-v"

@@ -286,13 +286,84 @@ class AnkiClient:
             return field_names[0] if field_names else None
 
     def get_first_field(self, note_type: str) -> str | None:
-        """Get the first field of a note type, which is usually the required field.
+        """Get the first field name for a note type.
 
         Args:
             note_type: The name of the note type
 
         Returns:
-            The name of the first field, or None if there are no fields
+            The name of the first field, or None if no fields exist
         """
-        field_names = self.get_field_names(note_type)
-        return field_names[0] if field_names else None
+        fields = self.get_field_names(note_type)
+        return fields[0] if fields else None
+
+    def get_deck_stats(self, deck_name: str) -> dict[str, int] | None:
+        """Get statistics for a deck.
+
+        Args:
+            deck_name: Name of the deck to query
+
+        Returns:
+            Dict with deck statistics (total, new, learning, review) or None if not available
+        """
+        try:
+            result = self._request("getDeckStats", deck=deck_name)
+            if not result:
+                return None
+            stats = result[0]  # getDeckStats returns a list with one item
+            return {
+                "total": stats["total_in_deck"],
+                "new": stats["new_count"],
+                "learning": stats["learn_count"],
+                "review": stats["review_count"],
+            }
+        except AnkiConnectError:
+            # If the endpoint isn't supported, return None
+            return None
+
+    def get_deck_note_types(
+        self,
+        deck_name: str,
+        field_requirements: dict[str, list[str]] | None = None,
+    ) -> list[tuple[str, int]]:
+        """Get note types used in a deck and their card counts, filtered by compatibility.
+
+        Args:
+            deck_name: Name of the deck to query
+            field_requirements: Dict mapping field concepts to possible field names
+                              e.g. {'audio': ['Audio', 'Sound', 'Media'],
+                                   'term': ['Chinese', 'Hanzi', 'Term']}
+
+        Returns:
+            List of (note_type, count) tuples for compatible note types
+        """
+        # Get all notes in the deck
+        notes = self._request("findNotes", query=f"deck:{deck_name}")
+        if not notes:
+            return []
+
+        # Get note info for all notes
+        note_info = self._request("notesInfo", notes=notes)
+
+        # Count notes by model type
+        model_counts: dict[str, int] = {}
+        for note in note_info:
+            model = note["modelName"]
+            model_counts[model] = model_counts.get(model, 0) + 1
+
+        # Filter by field requirements if specified
+        if field_requirements:
+            filtered_models = {}
+            for model_name, count in model_counts.items():
+                fields = set(self.get_field_names(model_name))
+                # Check each concept's requirements
+                matches_all = True
+                for possible_names in field_requirements.values():
+                    if not any(name in fields for name in possible_names):
+                        matches_all = False
+                        break
+                if matches_all:
+                    filtered_models[model_name] = count
+            model_counts = filtered_models
+
+        return sorted(model_counts.items())

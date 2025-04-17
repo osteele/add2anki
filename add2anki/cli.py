@@ -33,6 +33,217 @@ from add2anki.translation import StyleType, TranslationService
 console = Console()
 
 
+def select_deck(
+    anki_client: AnkiClient,
+    decks: list[str],
+    config,
+    config_field: str = "deck_name",
+    prompt_text: str = "Select deck",
+    default: str | None = None,
+) -> str:
+    """Select a deck using TUI if possible, else fallback to CLI prompt.
+    Updates config[config_field] after user confirmation.
+
+    Args:
+        anki_client: AnkiClient instance
+        decks: List of available deck names
+        config: Configuration object
+        config_field: Field name in config to store the selected deck
+        prompt_text: Text to show in the CLI prompt
+        default: Default deck to select (overrides config if provided)
+
+    Returns:
+        Selected deck name
+
+    Raises:
+        click.Abort: If selection is cancelled
+        click.ClickException: If there is an error during selection
+    """
+    import json
+    import subprocess
+    import sys
+
+    # Get default from config if not explicitly provided
+    default_deck = default or getattr(config, config_field, None)
+
+    # Handle edge cases
+    if not decks:
+        raise click.ClickException("No decks found in Anki. Please create at least one deck.")
+    if len(decks) == 1:
+        deck = decks[0]
+        console.print(f"[bold green]Using deck:[/bold green] {deck}")
+        # Update config with the selected deck
+        setattr(config, config_field, deck)
+        save_config(config)
+        return deck
+
+    # Try to use TUI if possible
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        # Extract port from anki_client
+        anki_port = getattr(anki_client, "port", 8765)
+        args = [sys.executable, "-m", "add2anki.textual_deck_select", "--port", str(anki_port)]
+        if default_deck:
+            args += ["--default_deck", default_deck]
+        # Use synchronous subprocess.run
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+
+        if result.returncode != 0:
+            raise click.ClickException(f"Deck selection failed: {result.stderr.strip()}")
+
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise click.ClickException(f"Invalid response from deck selection: {result.stdout}") from None
+
+        if data.get("cancelled"):
+            raise click.Abort()
+        if "deck" not in data:
+            raise click.ClickException("Deck selection failed: No deck returned.")
+
+        # Update config with the selected deck
+        deck = data["deck"]
+        setattr(config, config_field, deck)
+        save_config(config)
+        return deck
+
+    # Fallback CLI prompt
+    console.print("\nAvailable decks:")
+    for i, d in enumerate(decks, 1):
+        console.print(f"{i}. {d}")
+    default_selection = None
+    if default_deck:
+        try:
+            default_selection = decks.index(default_deck) + 1
+        except ValueError:
+            default_selection = 1
+
+    selection = IntPrompt.ask(
+        prompt_text,
+        choices=[str(i) for i in range(1, len(decks) + 1)],
+        default=str(default_selection) if default_selection else None,
+    )
+    deck = decks[int(selection) - 1]
+
+    # Update config with the selected deck
+    setattr(config, config_field, deck)
+    save_config(config)
+    return deck
+
+
+def select_note_type(
+    anki_client: AnkiClient,
+    note_types: list[str],
+    config,
+    config_field: str = "note_type",
+    prompt_text: str = "Select note type",
+    default: str | None = None,
+    context: str | None = None,
+) -> str:
+    """Select a note type using TUI if possible, else fallback to CLI prompt.
+    Updates config[config_field] after user confirmation.
+
+    Args:
+        anki_client: AnkiClient instance
+        note_types: List of available note type names
+        config: Configuration object
+        config_field: Field name in config to store the selected note type
+        prompt_text: Text to show in the CLI prompt
+        default: Default note type to select (overrides config if provided)
+        context: Optional context (e.g., "Chinese", "CSV") for display
+
+    Returns:
+        Selected note type name
+
+    Raises:
+        click.Abort: If selection is cancelled
+        click.ClickException: If there is an error during selection
+    """
+    import json
+    import subprocess
+    import sys
+
+    # Get default from config if not explicitly provided
+    default_note_type = default or getattr(config, config_field, None)
+
+    # Handle edge cases
+    if not note_types:
+        raise click.ClickException("No suitable note types found in Anki.")
+    if len(note_types) == 1:
+        note_type = note_types[0]
+        console.print(f"[bold green]Using note type:[/bold green] {note_type}")
+        # Update config with the selected note type
+        setattr(config, config_field, note_type)
+        save_config(config)
+        return note_type
+
+    # Try to use TUI if possible
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            # Just check if the module is available, we don't actually use it directly
+            import importlib.util
+
+            if not importlib.util.find_spec("add2anki.textual_ui"):
+                raise ImportError("Textual UI module not found")
+        except ImportError:
+            raise click.ClickException(
+                "Textual UI components not installed. Cannot run interactive selection."
+            ) from None
+
+        # Extract port from anki_client
+        anki_port = getattr(anki_client, "port", 8765)
+
+        # Prepare arguments for the subprocess
+        args = [sys.executable, "-m", "add2anki.textual_deck_select", "--note_type_only", "--port", str(anki_port)]
+        if default_note_type:
+            args += ["--default_note_type", default_note_type]
+
+        # Run the subprocess synchronously
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+
+        if result.returncode != 0:
+            raise click.ClickException(f"Note type selection failed: {result.stderr.strip()}")
+
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise click.ClickException(f"Invalid response from note type selection: {result.stdout}") from None
+
+        if data.get("cancelled"):
+            raise click.Abort()
+
+        if "note_type" not in data:
+            raise click.ClickException("Note type selection failed: No note type returned.")
+
+        note_type = data["note_type"]
+        # Update config with the selected note type
+        setattr(config, config_field, note_type)
+        save_config(config)
+        return note_type
+
+    # Fallback CLI prompt
+    console.print("\nAvailable note types:")
+    for i, nt in enumerate(note_types, 1):
+        console.print(f"{i}. {nt}")
+    default_selection = None
+    if default_note_type:
+        try:
+            default_selection = note_types.index(default_note_type) + 1
+        except ValueError:
+            default_selection = 1
+
+    selection = IntPrompt.ask(
+        prompt_text,
+        choices=[str(i) for i in range(1, len(note_types) + 1)],
+        default=str(default_selection) if default_selection else None,
+    )
+    note_type = note_types[int(selection) - 1]
+
+    # Update config with the selected note type
+    setattr(config, config_field, note_type)
+    save_config(config)
+    return note_type
+
+
 # Shared field mapping function for translation results
 def map_fields_to_anki(
     field_names: list[str],
@@ -604,7 +815,7 @@ def display_note_types(
 
 def process_tabular_file(
     file_path: str,
-    deck_name: str,
+    deck_name: str | None,
     anki_client: AnkiClient,
     audio_service: AudioGenerationService | None,
     style: StyleType,
@@ -618,7 +829,7 @@ def process_tabular_file(
 
     Args:
         file_path: Path to the CSV/TSV file
-        deck_name: The name of the Anki deck to add the cards to
+        deck_name: The name of the Anki deck to add the cards to, or None to select
         anki_client: The AnkiClient instance
         audio_service: The audio service instance
         style: The style of the translation
@@ -672,108 +883,81 @@ def process_tabular_file(
     # Load or create configuration
     config = load_config()
 
+    # Get deck name if not provided
+    selected_deck_name = deck_name
+    if not selected_deck_name:
+        try:
+            selected_deck_name = select_deck(anki_client, anki_client.get_deck_names(), config)
+        except click.Abort:
+            console.print("[yellow]Deck selection cancelled by user[/yellow]")
+            return
+        except click.ClickException as e:
+            console.print(f"[bold red]Error selecting deck:[/bold red] {e}")
+            return
+
     # We handle note type differently based on whether it's Chinese learning
     if is_chinese:
         console.print("[bold blue]Detected Chinese language learning table[/bold blue]")
 
-        # For Chinese learning, use the note type from command line or prompt
-        selected_note_type = note_type
+        # For Chinese learning, get suitable note types
+        suitable_note_types = find_suitable_note_types(anki_client)
 
-        if not selected_note_type:
-            # Find suitable note types for Chinese learning
-            suitable_note_types = find_suitable_note_types(anki_client)
+        if not suitable_note_types:
+            console.print("[bold red]Error:[/bold red] No suitable note types found in Anki.")
+            console.print(
+                "Please create a note type with fields for Hanzi/Chinese, Pinyin/Pronunciation, "
+                "and English/Translation."
+            )
+            return
 
-            if not suitable_note_types:
-                console.print("[bold red]Error:[/bold red] No suitable note types found in Anki.")
-                console.print(
-                    "Please create a note type with fields for Hanzi/Chinese, Pinyin/Pronunciation, "
-                    "and English/Translation."
-                )
-                return
+        # Extract just the note type names from tuples
+        note_type_names = [nt[0] for nt in suitable_note_types]
 
-            if len(suitable_note_types) == 1:
-                # If there's only one suitable note type, use it
-                selected_note_type, _ = suitable_note_types[0]
-                console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-            else:
-                display_note_types(suitable_note_types, anki_client, is_chinese=True)
-                # Set default selection to the previously used note type if available
-                default_selection = 1
-                if config.note_type:
-                    for i, (note_type_name, _) in enumerate(suitable_note_types, 1):
-                        if note_type_name == config.note_type:
-                            default_selection = i
-                            break
-
-                selection = IntPrompt.ask(
-                    "[bold blue]Select a note type[/bold blue]",
-                    choices=[str(i) for i in range(1, len(suitable_note_types) + 1)],
-                    default=str(default_selection),
-                )
-                note_type_tuple = suitable_note_types[int(selection) - 1]
-                selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-
-            # Save only the note type in the configuration
-            config.note_type = selected_note_type
-            if not dry_run:
-                save_config(config)
+        try:
+            # Use our new select_note_type function
+            selected_note_type = select_note_type(
+                anki_client,
+                note_type_names,
+                config,
+                default=note_type,
+                context="Chinese",
+            )
+        except click.Abort:
+            console.print("[yellow]Note type selection cancelled by user[/yellow]")
+            return
+        except click.ClickException as e:
+            console.print(f"[bold red]Error selecting note type:[/bold red] {e}")
+            return
     else:
         console.print("[bold blue]Non-Chinese language learning table detected[/bold blue]")
 
-        # For non-Chinese learning, only use note type from command line or prompt
-        # (don't use or save to config)
-        selected_note_type: str | None = note_type
+        # Filter note types that are compatible with our CSV headers
+        compatible_note_types = filter_compatible_note_types(anki_client, headers)
 
-        if not selected_note_type:
-            # Filter note types that are compatible with our CSV headers
-            compatible_note_types = filter_compatible_note_types(anki_client, headers)
+        if not compatible_note_types:
+            console.print("[bold red]Error:[/bold red] No compatible note types found in Anki.")
+            console.print("No note type has compatible fields that match your CSV headers.")
+            console.print(f"Your CSV has these columns: {', '.join(headers)}")
+            return
 
-            if not compatible_note_types:
-                console.print("[bold red]Error:[/bold red] No compatible note types found in Anki.")
-                console.print("No note type has compatible fields that match your CSV headers.")
-                console.print(f"Your CSV has these columns: {', '.join(headers)}")
-                return
+        try:
+            # Use our new select_note_type function
+            selected_note_type = select_note_type(
+                anki_client,
+                compatible_note_types,
+                config,
+                default=note_type,
+                context="CSV/TSV",
+            )
+        except click.Abort:
+            console.print("[yellow]Note type selection cancelled by user[/yellow]")
+            return
+        except click.ClickException as e:
+            console.print(f"[bold red]Error selecting note type:[/bold red] {e}")
+            return
 
-            if len(compatible_note_types) == 1:
-                # If there's only one compatible note type, use it
-                selected_note_type = compatible_note_types[0]
-                console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-            else:
-                display_note_types(compatible_note_types, anki_client, is_chinese=False)
-                # Set default selection to the previously used note type if available
-                default_selection = 1
-                if config.note_type:
-                    for i, note_type_name in enumerate(compatible_note_types, 1):
-                        if isinstance(note_type_name, tuple):
-                            if note_type_name[0] == config.note_type:
-                                default_selection = i
-                                break
-                        elif note_type_name == config.note_type:
-                            default_selection = i
-                            break
-
-                selection = IntPrompt.ask(
-                    "[bold blue]Select a note type[/bold blue]",
-                    choices=[str(i) for i in range(1, len(compatible_note_types) + 1)],
-                    default=str(default_selection),
-                )
-                note_type_tuple = compatible_note_types[int(selection) - 1]
-                selected_note_type = note_type_tuple[0] if isinstance(note_type_tuple, tuple) else note_type_tuple
-
-    # At this point we have a selected note type
+    # Get field names for the chosen note type
     field_names = anki_client.get_field_names(selected_note_type)
-
-    # Check if this note type is compatible with our CSV headers
-    is_compatible, error_message = check_note_type_compatibility(anki_client, selected_note_type, headers)
-    if not is_compatible:
-        console.print(f"[bold red]Error:[/bold red] {error_message}")
-        console.print(f"Your CSV has these columns: {', '.join(headers)}")
-        console.print(f"Note type '{selected_note_type}' requires a field that cannot be mapped from your data.")
-        console.print("Options:")
-        console.print("  1. Add the missing column to your CSV")
-        console.print("  2. Choose a different note type")
-        console.print("  3. Rename one of your CSV columns to match the required field name")
-        return
 
     # Map CSV/TSV headers to Anki fields
     field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
@@ -936,11 +1120,21 @@ def process_tabular_file(
 
             # Show preview in dry run mode
             if dry_run:
-                console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
+                console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{selected_deck_name}'")
                 console.print(f"[bold yellow]Note type:[/bold yellow] {selected_note_type}")
                 console.print(f"[bold yellow]Fields:[/bold yellow] {fields}")
-                if audio_config:
-                    console.print(f"[bold yellow]Audio:[/bold yellow] {audio_config['filename']}")
+                if audio_path:
+                    console.print(f"[bold yellow]Audio:[/bold yellow] {os.path.basename(audio_path)}")
+
+                # Show tags that would be applied
+                note_tags = []
+                if tags is not None:  # If tags parameter was provided
+                    if tags.strip():  # Non-empty string
+                        note_tags = [tag.strip() for tag in tags.split(",")]
+                    # Otherwise leave as empty list for empty string
+                else:  # If tags parameter was not provided (None)
+                    note_tags = ["add2anki"]
+
                 if note_tags:
                     console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
                 else:
@@ -955,10 +1149,10 @@ def process_tabular_file(
                 # Don't try to directly access audio_path without knowing its availability
 
                 note_id = anki_client.add_note(
-                    deck_name=deck_name,
+                    deck_name=selected_deck_name,
                     note_type=selected_note_type,
                     fields=fields,
-                    audio=cast(dict[str, str | list[str]], audio_config),
+                    audio=cast(dict[str, str | list[str]], audio_config) if audio_config else None,
                     tags=tags.split(",") if tags else ["add2anki"],
                 )
                 console.print(f"[bold green]✓ Added note with ID:[/bold green] {note_id}")
@@ -973,7 +1167,7 @@ def process_tabular_file(
 
     # Update the last used deck in config
     if is_chinese:
-        config.deck_name = deck_name
+        config.deck_name = selected_deck_name
         if not dry_run:
             save_config(config)
 
@@ -1045,34 +1239,26 @@ def process_sentence(
         selected_note_type = note_type
     else:
         note_types = find_suitable_note_types(anki_client)
+
         if not note_types:
             raise Add2ankiError("No suitable note types found")
         if len(note_types) == 1:
             note_type_tuple = note_types[0]
             selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-            console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
         else:
             display_note_types(note_types, anki_client, is_chinese=True)
-
-            # Set default selection to the previously used note type if available
-            default_selection = 1
-            if config.note_type:
-                for i, (note_type_name, _) in enumerate(note_types, 1):
-                    if note_type_name == config.note_type:
-                        default_selection = i
-                        break
-
             selection = IntPrompt.ask(
                 "[bold blue]Select a note type[/bold blue]",
                 choices=[str(i) for i in range(1, len(note_types) + 1)],
-                default=str(default_selection),
+                default=1,
             )
-            note_type_tuple = note_types[int(selection) - 1]
+            note_type_tuple = note_types[selection - 1]
             selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
 
         # Save the selected note type as the default for future use
         config.note_type = selected_note_type
-        save_config(config)
+        if not dry_run:
+            save_config(config)
 
     # Get field names
     field_names = anki_client.get_field_names(selected_note_type)
@@ -1219,7 +1405,7 @@ def process_batch(
                 choices=[str(i) for i in range(1, len(note_types) + 1)],
                 default=1,
             )
-            note_type_tuple = note_types[selection - 1]
+            note_type_tuple = note_types[int(selection) - 1]
             note_type = note_type_tuple[0]  # Extract note type name from tuple
 
     # Get field names
@@ -1339,7 +1525,7 @@ def process_srt_file(
                     selected_note_type, _ = suitable_note_types[0]
                     console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
 
-                    # Save only the note type in the configuration
+                    # Save the selected note type as the default for future use
                     config.note_type = selected_note_type
                     if not dry_run:
                         save_config(config)
@@ -1353,12 +1539,12 @@ def process_srt_file(
                     note_type_tuple = suitable_note_types[selection - 1]
                     selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
 
-                    # Save only the note type in the configuration
+                    # Save the selected note type as the default for future use
                     config.note_type = selected_note_type
                     if not dry_run:
                         save_config(config)
 
-        # Get field mappings for the selected note type
+        # Get field names for the chosen note type
         field_names = anki_client.get_field_names(selected_note_type)
 
         # Update the last used deck in config
@@ -1368,11 +1554,12 @@ def process_srt_file(
 
         # Process tags
         note_tags = []
-        if tags is not None:
-            if tags:  # If tags is not empty string
+        if tags is not None:  # If tags parameter was provided
+            if tags.strip():  # Non-empty string
                 note_tags = [tag.strip() for tag in tags.split(",")]
-        else:
-            note_tags = ["add2anki", "srt"]
+            # Otherwise leave as empty list for empty string
+        else:  # If tags parameter was not provided (None)
+            note_tags = ["add2anki"]
 
         # Display tags information
         if note_tags:
@@ -1441,7 +1628,9 @@ def process_srt_file(
                         # Prepare audio field
                         sound_field = field_names[2] if len(field_names) > 2 else "Sound"
                         audio_config = create_audio_config(
-                            audio_path, field_names, [sound_field] if sound_field in field_names else ["Sound"]
+                            audio_path,
+                            field_names,
+                            [sound_field] if sound_field in field_names else ["Sound"],
                         )
                     else:
                         # In dry-run mode, just create a placeholder for display
