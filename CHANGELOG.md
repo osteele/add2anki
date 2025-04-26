@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+### Added
+- `--version` command-line option to display the current version (`add2anki --version`)
+
 ## [0.1.2] - 2025-04-08
 ### Fixed
 - Improved default note type selection in prompts

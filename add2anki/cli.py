@@ -1,6 +1,7 @@
 """Command-line interface for add2anki."""
 
 import csv
+import importlib.metadata
 import logging
 import os
 import pathlib
@@ -1912,6 +1913,18 @@ def interactive_add(
     type=click.Choice(["en", "zh", "ja", "fr", "de"], case_sensitive=False),
     help="Target language code. If not specified, will be determined based on source language.",
 )
+@click.option(
+    "--short-version",
+    help="Show just the version number and exit.",
+    is_flag=True,
+    default=False,
+)
+@click.option(
+    "--version",
+    is_flag=True,
+    default=False,
+    help="Show the version and exit.",
+)
 def main(
     sentences: tuple[str, ...],
     deck: str | None,
@@ -1928,12 +1941,23 @@ def main(
     launch_anki: bool,
     source_lang: str | None,
     target_lang: str | None,
-) -> None:
+    version: bool,
+    short_version: bool,
+):
     """Add language learning cards to Anki.
 
     SENTENCES are the sentences to add. If not provided, will read from FILE.
     If a SENTENCE appears to be a file path and exists, it will be processed as a file.
     """
+    if short_version:
+        v = importlib.metadata.version("add2anki")
+        click.echo(v)
+        return
+    if version:
+        v = importlib.metadata.version("add2anki")
+        click.echo(f"add2anki version {v}")
+        return
+
     if debug:
         logging.basicConfig(level=logging.DEBUG)
 
@@ -1995,6 +2019,11 @@ def main(
     # Create services once
     translation_service = TranslationService()
     audio_service = None if audio_provider == "none" else create_audio_service(audio_provider)
+
+    if version:
+        v = importlib.metadata.version("add2anki")
+        click.echo(f"add2anki version {v}")
+        return
 
     if arg_info["mode"] == "interactive":
         interactive_add(
