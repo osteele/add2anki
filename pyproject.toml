@@ -57,6 +57,10 @@ indent-style = "space"
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
 
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

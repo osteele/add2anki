@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 ### Added
 - `--version` command-line option to display the current version (`add2anki --version`)
 
+### Changed
+- Refactored deck and note type selection into reusable helper functions
+- Improved table display for deck and note type selection with visual highlighting of defaults
+
+### Fixed
+- Fixed issue where note type lists weren't always displayed before asking for selection
+- Improved user feedback with consistent UI for deck and note type selection
+- Enhanced error handling for IntPrompt selections
+- Fixed handling of default values in selection prompts when no valid default exists
+
 ## [0.1.2] - 2025-04-08
 ### Fixed
 - Improved default note type selection in prompts

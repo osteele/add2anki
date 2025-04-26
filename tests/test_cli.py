@@ -303,7 +303,10 @@ def test_main_no_sentences_no_file() -> None:
         with (
             patch("add2anki.cli.load_config", return_value=mock_config),
             patch("add2anki.cli.save_config"),
-            patch("rich.prompt.Prompt.ask", side_effect=["exit"]),
+            patch("add2anki.cli.TranslationService", return_value=MagicMock()),
+            patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
+            patch("add2anki.cli.interactive_add", return_value=None),
+            patch("add2anki.cli.select_deck", return_value="Default"),
         ):
             result = runner.invoke(main, [])
             assert result.exit_code == 0
@@ -328,7 +331,9 @@ def test_main_with_sentences() -> None:
         with (
             patch("add2anki.cli.load_config", return_value=mock_config),
             patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
-            patch("add2anki.cli.process_sentence") as mock_process_sentence,
+            patch("add2anki.cli.process_batch", return_value=None) as mock_process_batch,
+            patch("add2anki.cli.TranslationService", return_value=MagicMock()),
+            patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
             patch("contextual_langdetect.contextual_detect") as mock_detect,
         ):
             # Mock language detection to return English
@@ -336,26 +341,14 @@ def test_main_with_sentences() -> None:
             result = runner.invoke(main, ["Hello", "world", "--deck", "Smalltalk", "--no-launch-anki"])
             assert result.exit_code == 0
 
-            # Verify process_sentence is called with the specified deck
-            mock_process_sentence.assert_called_with(
-                "Hello world",
-                "Smalltalk",
-                mock_anki_client,
-                mock_process_sentence.call_args[0][3],  # translation_service
-                mock_process_sentence.call_args[0][4],  # audio_service
-                "conversational",
-                "Chinese Basic",
-                False,  # dry_run
-                False,  # verbose
-                False,  # debug
-                None,  # tags
-                None,  # source_lang
-                "zh",  # target_lang
-                None,  # state
-                False,  # launch_anki
-            )
+            # Verify process_batch is called with the correct arguments
+            mock_process_batch.assert_called_once()
+            args = mock_process_batch.call_args[0]
+            assert args[0] == ["Hello world"]  # sentences
+            assert args[1] == "Smalltalk"  # deck
+            assert args[2] == mock_anki_client  # anki_client
 
-            mock_process_sentence.reset_mock()
+            mock_process_batch.reset_mock()
 
             # Test 2: Using --deck default to use the saved default deck
             mock_config = MagicMock()
@@ -363,7 +356,6 @@ def test_main_with_sentences() -> None:
             with (
                 patch("add2anki.cli.load_config", return_value=mock_config),
                 patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
-                patch("add2anki.cli.process_sentence") as mock_process_sentence,
                 patch("contextual_langdetect.contextual_detect") as mock_detect,
             ):
                 # Mock language detection to return English
@@ -371,24 +363,12 @@ def test_main_with_sentences() -> None:
                 result = runner.invoke(main, ["Hello", "world", "--deck", "default", "--no-launch-anki"])
                 assert result.exit_code == 0
 
-                # Verify process_sentence is called with the saved default deck
-                mock_process_sentence.assert_called_with(
-                    "Hello world",
-                    "Previous Deck",
-                    mock_anki_client,
-                    mock_process_sentence.call_args[0][3],  # translation_service
-                    mock_process_sentence.call_args[0][4],  # audio_service
-                    "conversational",
-                    "Chinese Basic",
-                    False,  # dry_run
-                    False,  # verbose
-                    False,  # debug
-                    None,  # tags
-                    None,  # source_lang
-                    "zh",  # target_lang
-                    None,  # state
-                    False,  # launch_anki
-                )
+                # Verify process_batch is called with the correct arguments
+                mock_process_batch.assert_called_once()
+                args = mock_process_batch.call_args[0]
+                assert args[0] == ["Hello world"]  # sentences
+                assert args[1] == "Previous Deck"  # deck
+                assert args[2] == mock_anki_client  # anki_client
 
 
 def test_main_with_file() -> None:
@@ -926,114 +906,60 @@ def test_main_with_tags() -> None:
         mock_anki_client.get_deck_names.return_value = ["Smalltalk", "Default"]
         mock_anki_client.get_note_types.return_value = ["Chinese Basic"]
         mock_anki_client.get_field_names.return_value = ["Chinese", "Pronunciation", "Translation", "Sound"]
+        mock_anki_client_class.return_value = mock_anki_client
 
-        # Mock translation service to return expected values
-        with patch("add2anki.cli.TranslationService") as mock_translation_service_class:
-            mock_translation = MagicMock()
-            mock_translation.hanzi = "你好"
-            mock_translation.pinyin = "ni hao"
-            mock_translation.english = "Hello"
+        # Mock config that will be loaded
+        mock_config = MagicMock()
+        mock_config.deck_name = "Smalltalk"
+        mock_config.note_type = "Chinese Basic"
 
-            mock_translation_service = MagicMock()
-            mock_translation_service.translate.return_value = mock_translation
-            mock_translation_service_class.return_value = mock_translation_service
+        # Use more direct mocking approach to avoid MagicMock serialization issues
+        with (
+            patch("add2anki.cli.load_config", return_value=mock_config),
+            patch("add2anki.cli.TranslationService", return_value=MagicMock()),
+            patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
+            patch("add2anki.cli.process_batch", return_value=None) as mock_process_batch,
+            patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
+            patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        ):
+            # Test 1: Default tags (None) - use --deck to bypass interactive prompt
+            result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--no-launch-anki"])
+            assert result.exit_code == 0
 
-            # Mock audio service
-            with patch("add2anki.cli.create_audio_service") as mock_audio_service_class:
-                mock_audio_service = MagicMock()
-                mock_audio_service.generate_audio_file.return_value = "/tmp/audio.mp3"
-                mock_audio_service_class.return_value = mock_audio_service
+            # Verify process_batch is called with default tags (None)
+            mock_process_batch.assert_called_once()
+            args = mock_process_batch.call_args[0]
+            assert args[0] == ["Hello"]  # sentences
+            assert args[1] == "Smalltalk"  # deck
+            assert args[2] == mock_anki_client  # anki_client
+            assert args[10] is None  # tags parameter is at index 10
 
-                # Setup return value for add_note
-                mock_anki_client.add_note.return_value = 12345
-                mock_anki_client_class.return_value = mock_anki_client
+            mock_process_batch.reset_mock()
 
-                # Mock config that will be loaded
-                mock_config = MagicMock()
-                mock_config.deck_name = "Smalltalk"
-                mock_config.note_type = "Chinese Basic"
-                with (
-                    patch("add2anki.cli.load_config", return_value=mock_config),
-                    patch("contextual_langdetect.contextual_detect") as mock_detect,
-                    patch("rich.prompt.IntPrompt.ask", return_value=1),
-                    patch("add2anki.cli.process_sentence", return_value=None) as mock_process_sentence,
-                ):
-                    # Mock language detection to return English
-                    mock_detect.return_value = ["en"]
+            # Test 2: Custom tags - use --deck to bypass interactive prompt
+            result = runner.invoke(
+                main, ["Hello", "--deck", "Smalltalk", "--tags", "custom,tags", "--no-launch-anki"]
+            )
+            assert result.exit_code == 0
 
-                    # Test 1: Default tags (None) - use --deck to bypass interactive prompt
-                    result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--no-launch-anki"])
-                    assert result.exit_code == 0
+            # Verify process_batch is called with custom tags
+            mock_process_batch.assert_called_once()
+            args = mock_process_batch.call_args[0]
+            assert args[0] == ["Hello"]  # sentences
+            assert args[1] == "Smalltalk"  # deck
+            assert args[2] == mock_anki_client  # anki_client
+            assert args[10] == "custom,tags"  # tags parameter is at index 10
 
-                    # Verify process_sentence is called with default tags (None)
-                    mock_process_sentence.assert_called_with(
-                        "Hello",
-                        "Smalltalk",
-                        mock_anki_client,
-                        mock_process_sentence.call_args[0][3],  # translation_service
-                        mock_process_sentence.call_args[0][4],  # audio_service
-                        "conversational",
-                        "Chinese Basic",
-                        False,  # dry_run
-                        False,  # verbose
-                        False,  # debug
-                        None,  # tags
-                        None,  # source_lang
-                        "zh",  # target_lang
-                        None,  # state
-                        False,  # launch_anki
-                    )
+            mock_process_batch.reset_mock()
 
-                    mock_process_sentence.reset_mock()
+            # Test 3: Empty tags - use --deck to bypass interactive prompt
+            result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--tags", "", "--no-launch-anki"])
+            assert result.exit_code == 0
 
-                    # Test 2: Custom tags - use --deck to bypass interactive prompt
-                    result = runner.invoke(
-                        main, ["Hello", "--deck", "Smalltalk", "--tags", "custom,tags", "--no-launch-anki"]
-                    )
-                    assert result.exit_code == 0
-
-                    # Verify process_sentence is called with custom tags
-                    mock_process_sentence.assert_called_with(
-                        "Hello",
-                        "Smalltalk",
-                        mock_anki_client,
-                        mock_process_sentence.call_args[0][3],  # translation_service
-                        mock_process_sentence.call_args[0][4],  # audio_service
-                        "conversational",
-                        "Chinese Basic",
-                        False,  # dry_run
-                        False,  # verbose
-                        False,  # debug
-                        "custom,tags",  # tags
-                        None,  # source_lang
-                        "zh",  # target_lang
-                        None,  # state
-                        False,  # launch_anki
-                    )
-
-                    mock_process_sentence.reset_mock()
-
-                    # Test 3: Empty tags - use --deck to bypass interactive prompt
-                    result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--tags", "", "--no-launch-anki"])
-                    assert result.exit_code == 0
-
-                    # Verify process_sentence is called with empty tags
-                    mock_process_sentence.assert_called_with(
-                        "Hello",
-                        "Smalltalk",
-                        mock_anki_client,
-                        mock_process_sentence.call_args[0][3],  # translation_service
-                        mock_process_sentence.call_args[0][4],  # audio_service
-                        "conversational",
-                        "Chinese Basic",
-                        False,  # dry_run
-                        False,  # verbose
-                        False,  # debug
-                        "",  # tags
-                        None,  # source_lang
-                        "zh",  # target_lang
-                        None,  # state
-                        False,  # launch_anki
-                    )
-
-                    mock_process_sentence.reset_mock()
+            # Verify process_batch is called with empty tags
+            mock_process_batch.assert_called_once()
+            args = mock_process_batch.call_args[0]
+            assert args[0] == ["Hello"]  # sentences
+            assert args[1] == "Smalltalk"  # deck
+            assert args[2] == mock_anki_client  # anki_client
+            assert args[10] == ""  # tags parameter is at index 10

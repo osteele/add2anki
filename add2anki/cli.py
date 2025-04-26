@@ -527,30 +527,127 @@ def create_audio_config(
     }
 
 
+def display_decks(
+    decks: list[str],
+    default_deck: str | None = None,
+) -> None:
+    """Display available decks in a consistent tabular format.
+
+    Args:
+        decks: List of deck names
+        default_deck: The name of the default/previously selected deck to highlight
+    """
+    table = Table(show_header=True, header_style="bold magenta", title="Available Decks")
+    table.add_column("#", style="dim", width=3)
+    table.add_column("Deck Name", style="bold blue")
+    table.add_column("Default", style="dim", width=10)
+
+    for i, deck in enumerate(decks, 1):
+        # Highlight the default/previously used deck
+        is_default = ""
+        row_num = str(i)
+        if default_deck and deck == default_deck:
+            is_default = "[bold green]✓ Default[/bold green]"
+            row_num = f"[bold green]{i}[/bold green]"
+
+        table.add_row(row_num, deck, is_default)
+
+    console.print(table)
+
+
+def select_deck(anki_client: AnkiClient) -> str:
+    """Prompt user to select an Anki deck.
+
+    Displays available decks and prompts the user to select one.
+    Uses previously saved deck as the default selection if available.
+
+    Args:
+        anki_client: AnkiClient instance
+
+    Returns:
+        The selected deck name
+    """
+    # Get available decks
+    decks = anki_client.get_deck_names()
+    if not decks:
+        raise Add2ankiError("No decks found in Anki")
+
+    # Load configuration for default
+    config = load_config()
+
+    # If there's only one deck, use it
+    if len(decks) == 1:
+        selected_deck = decks[0]
+        console.print(f"[bold green]Using deck:[/bold green] {selected_deck}")
+
+        # Save selection as default
+        config.deck_name = selected_deck
+        save_config(config)
+        return selected_deck
+
+    # Display available decks with default highlighted
+    display_decks(decks, config.deck_name)
+
+    # Find index of default deck for selection
+    default_index = None
+    if config.deck_name and config.deck_name in decks:
+        default_index = decks.index(config.deck_name) + 1
+
+    # Prompt for selection
+    choices = [str(i) for i in range(1, len(decks) + 1)]
+    if default_index is not None:
+        selection = IntPrompt.ask(
+            "[bold blue]Select deck[/bold blue]",
+            choices=choices,
+            default=str(default_index),
+        )
+    else:
+        selection = IntPrompt.ask(
+            "[bold blue]Select deck[/bold blue]",
+            choices=choices,
+        )
+
+    # Get the selected deck
+    selected_deck = decks[int(selection) - 1]
+
+    # Save selection as default
+    config.deck_name = selected_deck
+    save_config(config)
+
+    return selected_deck
+
+
 def display_note_types(
-    note_types: list[str] | list[tuple[str, FieldMapping]], anki_client: AnkiClient, is_chinese: bool = False
+    note_types: list[tuple[str, FieldMapping]],
+    anki_client: AnkiClient,
+    is_chinese: bool = False,
+    default_note_type: str | None = None,
 ) -> None:
     """Display available note types in a consistent tabular format.
 
     Args:
-        note_types: Either a list of note type names or a list of tuples containing (note_type_name, field_mapping)
+        note_types: List of tuples containing (note_type_name, field_mapping)
         anki_client: AnkiClient instance
         is_chinese: Whether this is for Chinese learning (affects field highlighting)
+        default_note_type: The name of the default/previously selected note type to highlight
     """
+    # Load config to check for default note type if not provided
+    if default_note_type is None:
+        config = load_config()
+        default_note_type = config.note_type
+
     table = Table(show_header=True, header_style="bold magenta", title="Available Note Types")
     table.add_column("#", style="dim", width=3)
     table.add_column("Note Type", style="bold blue")
     table.add_column("Fields", style="green")
     table.add_column("Audio Field", style="yellow")
     table.add_column("Card Types", style="cyan")
+    table.add_column("Default", style="dim", width=10)
 
     for i, note_type_entry in enumerate(note_types, 1):
-        # Handle both string and tuple inputs
-        if isinstance(note_type_entry, str):
-            nt = note_type_entry
-            mapping: FieldMapping = {}  # type: ignore
-        else:
-            nt, mapping = note_type_entry
+        # Extract information from entry
+        nt = note_type_entry[0]
+        mapping = note_type_entry[1] or {}  # Use empty dict if None
 
         # Get card templates
         card_templates = anki_client.get_card_templates(nt)
@@ -588,19 +685,120 @@ def display_note_types(
             else next((f for f in field_names if "sound" in f.lower() or "audio" in f.lower()), "[dim]N/A[/dim]")
         )
 
-        table.add_row(
-            str(i),
-            nt,
-            fields_str,
-            audio_field,
-            cards_str,
-        )
+        # Check if this is the default note type
+        is_default = ""
+        if default_note_type and nt == default_note_type:
+            is_default = "[bold green]✓ Default[/bold green]"
+            # Also highlight the row number for better visibility
+            row_num = f"[bold green]{i}[/bold green]"
+        else:
+            row_num = str(i)
+
+        table.add_row(row_num, nt, fields_str, audio_field, cards_str, is_default)
 
     console.print(table)
 
     if is_chinese:
         console.print("\nField colors: [bold blue]Hanzi[/bold blue] • [green]Pinyin[/green] • [yellow]English[/yellow]")
     console.print("Fields are separated by • bullets for better readability")
+
+
+def select_note_type(
+    anki_client: AnkiClient, note_type: str | None = None, is_chinese: bool = True, save_to_config: bool = True
+) -> str:
+    """Prompt user to select an Anki note type.
+
+    Displays available note types and prompts the user to select one.
+    Uses previously saved note type as the default selection if available.
+
+    Args:
+        anki_client: AnkiClient instance
+        note_type: Pre-specified note type to use (bypasses selection if provided)
+        is_chinese: Whether this is for Chinese learning (affects field highlighting)
+        save_to_config: Whether to save the selection as default
+
+    Returns:
+        The selected note type name
+
+    Raises:
+        Add2ankiError: If no suitable note types are found
+    """
+    # Load configuration for default
+    config = load_config()
+
+    # If note_type is provided, use it directly without prompting
+    if note_type:
+        if note_type == "default" and config.note_type:
+            # Handle special 'default' value
+            selected_note_type = config.note_type
+            console.print(f"[bold green]Using previously saved note type:[/bold green] {selected_note_type}")
+        else:
+            selected_note_type = note_type
+            console.print(f"[bold green]Using specified note type:[/bold green] {selected_note_type}")
+
+        # Save selection as default if requested
+        if save_to_config:
+            config.note_type = selected_note_type
+            save_config(config)
+
+        return selected_note_type
+
+    # Find suitable note types based on field structure
+    suitable_note_types = find_suitable_note_types(anki_client)
+
+    if not suitable_note_types:
+        raise Add2ankiError("No suitable note types found in Anki. Please create a note type with appropriate fields.")
+
+    # If there's only one suitable note type, use it
+    if len(suitable_note_types) == 1:
+        note_type_tuple = suitable_note_types[0]
+        selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
+        console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
+
+        # Save selection as default if requested
+        if save_to_config:
+            config.note_type = selected_note_type
+            save_config(config)
+
+        return selected_note_type
+
+    # Display available note types with default highlighted
+    display_note_types(suitable_note_types, anki_client, is_chinese, config.note_type)
+
+    # Find default selection index
+    default_index = None
+    if config.note_type:
+        for i, note_type_entry in enumerate(suitable_note_types, 1):
+            nt_name = note_type_entry[0]
+            if nt_name == config.note_type:
+                default_index = i
+                break
+
+    # Prompt for selection
+    choices = [str(i) for i in range(1, len(suitable_note_types) + 1)]
+    if default_index is not None:
+        selection = IntPrompt.ask(
+            "[bold blue]Select a note type[/bold blue]",
+            choices=choices,
+            default=str(default_index),
+        )
+    else:
+        selection = IntPrompt.ask(
+            "[bold blue]Select a note type[/bold blue]",
+            choices=choices,
+        )
+
+    # Get the selected note type
+    note_type_tuple = suitable_note_types[int(selection) - 1]
+    # Extract note type name
+    selected_note_type = note_type_tuple[0]
+
+    # Save selection as default if requested
+    if save_to_config:
+        config.note_type = selected_note_type
+        save_config(config)
+
+    return selected_note_type
 
 
 def process_tabular_file(
@@ -677,89 +875,44 @@ def process_tabular_file(
     if is_chinese:
         console.print("[bold blue]Detected Chinese language learning table[/bold blue]")
 
-        # For Chinese learning, use the note type from command line or prompt
-        selected_note_type = note_type
-
-        if not selected_note_type:
-            # Find suitable note types for Chinese learning
-            suitable_note_types = find_suitable_note_types(anki_client)
-
-            if not suitable_note_types:
-                console.print("[bold red]Error:[/bold red] No suitable note types found in Anki.")
-                console.print(
-                    "Please create a note type with fields for Hanzi/Chinese, Pinyin/Pronunciation, "
-                    "and English/Translation."
-                )
-                return
-
-            if len(suitable_note_types) == 1:
-                # If there's only one suitable note type, use it
-                selected_note_type, _ = suitable_note_types[0]
-                console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-            else:
-                display_note_types(suitable_note_types, anki_client, is_chinese=True)
-                # Set default selection to the previously used note type if available
-                default_selection = 1
-                if config.note_type:
-                    for i, (note_type_name, _) in enumerate(suitable_note_types, 1):
-                        if note_type_name == config.note_type:
-                            default_selection = i
-                            break
-
-                selection = IntPrompt.ask(
-                    "[bold blue]Select a note type[/bold blue]",
-                    choices=[str(i) for i in range(1, len(suitable_note_types) + 1)],
-                    default=str(default_selection),
-                )
-                note_type_tuple = suitable_note_types[int(selection) - 1]
-                selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-
-            # Save only the note type in the configuration
-            config.note_type = selected_note_type
-            if not dry_run:
-                save_config(config)
+        # Use our helper function for note type selection
+        try:
+            selected_note_type = select_note_type(anki_client, note_type, is_chinese=True, save_to_config=(not dry_run))
+        except Add2ankiError as e:
+            console.print(f"[bold red]Error: {e}[/bold red]")
+            return
     else:
         console.print("[bold blue]Non-Chinese language learning table detected[/bold blue]")
 
-        # For non-Chinese learning, only use note type from command line or prompt
-        # (don't use or save to config)
-        selected_note_type: str | None = note_type
+        # Filter note types that are compatible with our CSV headers
+        compatible_note_types = filter_compatible_note_types(anki_client, headers)
 
-        if not selected_note_type:
-            # Filter note types that are compatible with our CSV headers
-            compatible_note_types = filter_compatible_note_types(anki_client, headers)
+        if not compatible_note_types:
+            console.print("[bold red]Error:[/bold red] No compatible note types found in Anki.")
+            console.print("No note type has compatible fields that match your CSV headers.")
+            console.print(f"Your CSV has these columns: {', '.join(headers)}")
+            return
 
-            if not compatible_note_types:
-                console.print("[bold red]Error:[/bold red] No compatible note types found in Anki.")
-                console.print("No note type has compatible fields that match your CSV headers.")
-                console.print(f"Your CSV has these columns: {', '.join(headers)}")
-                return
+        # Use our helper function for note type selection
+        try:
+            # If there's only one compatible note type, preselect it by setting note_type
+            # This ensures select_note_type shows the appropriate message
+            preselected_note_type = note_type or (compatible_note_types[0] if len(compatible_note_types) == 1 else None)
 
-            if len(compatible_note_types) == 1:
-                # If there's only one compatible note type, use it
-                selected_note_type = compatible_note_types[0]
-                console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-            else:
-                display_note_types(compatible_note_types, anki_client, is_chinese=False)
-                # Set default selection to the previously used note type if available
-                default_selection = 1
-                if config.note_type:
-                    for i, note_type_name in enumerate(compatible_note_types, 1):
-                        if isinstance(note_type_name, tuple):
-                            if note_type_name[0] == config.note_type:
-                                default_selection = i
-                                break
-                        elif note_type_name == config.note_type:
-                            default_selection = i
-                            break
+            # We'll override the default note types with our filtered list of compatible ones
+            selected_note_type = select_note_type(
+                anki_client, preselected_note_type, is_chinese=False, save_to_config=(not dry_run)
+            )
 
-                selection = IntPrompt.ask(
-                    "[bold blue]Select a note type[/bold blue]",
-                    choices=[str(i) for i in range(1, len(compatible_note_types) + 1)],
-                    default=str(default_selection),
-                )
-                note_type_tuple = compatible_note_types[int(selection) - 1]
-                selected_note_type = note_type_tuple[0] if isinstance(note_type_tuple, tuple) else note_type_tuple
+            # Verify the selected note type is compatible with our headers
+            if selected_note_type not in compatible_note_types:
+                is_compatible, error_message = check_note_type_compatibility(anki_client, selected_note_type, headers)
+                if not is_compatible:
+                    console.print(f"[bold red]Warning:[/bold red] {error_message}")
+                    console.print("This note type may not work well with your CSV columns.")
+        except Add2ankiError as e:
+            console.print(f"[bold red]Error: {e}[/bold red]")
+            return
 
     # At this point we have a selected note type
     field_names = anki_client.get_field_names(selected_note_type)
@@ -959,7 +1112,7 @@ def process_tabular_file(
                     deck_name=deck_name,
                     note_type=selected_note_type,
                     fields=fields,
-                    audio=cast(dict[str, str | list[str]], audio_config),
+                    audio=cast(dict[str, str | list[str]], audio_config) if audio_config else None,
                     tags=tags.split(",") if tags else ["add2anki"],
                 )
                 console.print(f"[bold green]✓ Added note with ID:[/bold green] {note_id}")
@@ -1035,45 +1188,8 @@ def process_sentence(
     if verbose:
         console.print(f"[blue]Target language: {target_lang}[/blue]")
 
-    # Get note type
-    config = load_config()
-    selected_note_type: str
-
-    # Handle special 'default' value
-    if note_type == "default" and config.note_type:
-        selected_note_type = config.note_type
-    elif note_type:
-        selected_note_type = note_type
-    else:
-        note_types = find_suitable_note_types(anki_client)
-        if not note_types:
-            raise Add2ankiError("No suitable note types found")
-        if len(note_types) == 1:
-            note_type_tuple = note_types[0]
-            selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-            console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-        else:
-            display_note_types(note_types, anki_client, is_chinese=True)
-
-            # Set default selection to the previously used note type if available
-            default_selection = 1
-            if config.note_type:
-                for i, (note_type_name, _) in enumerate(note_types, 1):
-                    if note_type_name == config.note_type:
-                        default_selection = i
-                        break
-
-            selection = IntPrompt.ask(
-                "[bold blue]Select a note type[/bold blue]",
-                choices=[str(i) for i in range(1, len(note_types) + 1)],
-                default=str(default_selection),
-            )
-            note_type_tuple = note_types[int(selection) - 1]
-            selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-
-        # Save the selected note type as the default for future use
-        config.note_type = selected_note_type
-        save_config(config)
+    # Get note type using our helper function
+    selected_note_type = select_note_type(anki_client, note_type)
 
     # Get field names
     field_names = anki_client.get_field_names(selected_note_type)
@@ -1205,23 +1321,8 @@ def process_batch(
     if verbose:
         console.print(f"[blue]Target language: {target_lang}[/blue]")
 
-    # Get note type
-    if not note_type:
-        note_types = find_suitable_note_types(anki_client)
-        if not note_types:
-            raise Add2ankiError("No suitable note types found")
-        if len(note_types) == 1:
-            note_type_tuple = note_types[0]
-            note_type = note_type_tuple[0]  # Extract note type name from tuple
-        else:
-            display_note_types(note_types, anki_client, is_chinese=True)
-            selection = IntPrompt.ask(
-                "[bold blue]Select a note type[/bold blue]",
-                choices=[str(i) for i in range(1, len(note_types) + 1)],
-                default=1,
-            )
-            note_type_tuple = note_types[selection - 1]
-            note_type = note_type_tuple[0]  # Extract note type name from tuple
+    # Get note type using our helper function
+    note_type = select_note_type(anki_client, note_type)
 
     # Get field names
     anki_client.get_field_names(note_type)
@@ -1316,48 +1417,8 @@ def process_srt_file(
         # Load or create configuration
         config = load_config()
 
-        # Initialize selected_note_type
-        selected_note_type: str
-        if note_type:
-            selected_note_type = note_type
-        else:
-            # If note_type is not provided, use the one from config or find suitable ones
-            if config.note_type:
-                selected_note_type = config.note_type
-            else:
-                suitable_note_types = find_suitable_note_types(anki_client)
-
-                if not suitable_note_types:
-                    console.print("[bold red]Error:[/bold red] No suitable note types found in Anki.")
-                    console.print(
-                        "Please create a note type with fields for Hanzi/Chinese, Pinyin/Pronunciation, "
-                        "and English/Translation."
-                    )
-                    raise Add2ankiError("No suitable note types found")
-
-                if len(suitable_note_types) == 1:
-                    # If there's only one suitable note type, use it
-                    selected_note_type, _ = suitable_note_types[0]
-                    console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-
-                    # Save only the note type in the configuration
-                    config.note_type = selected_note_type
-                    if not dry_run:
-                        save_config(config)
-                else:
-                    display_note_types(suitable_note_types, anki_client, is_chinese=True)
-                    selection = IntPrompt.ask(
-                        "[bold blue]Select a note type[/bold blue]",
-                        choices=[str(i) for i in range(1, len(suitable_note_types) + 1)],
-                        default=1,
-                    )
-                    note_type_tuple = suitable_note_types[selection - 1]
-                    selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-
-                    # Save only the note type in the configuration
-                    config.note_type = selected_note_type
-                    if not dry_run:
-                        save_config(config)
+        # Get note type using our helper function
+        selected_note_type = select_note_type(anki_client, note_type, save_to_config=(not dry_run))
 
         # Get field mappings for the selected note type
         field_names = anki_client.get_field_names(selected_note_type)
@@ -1399,16 +1460,27 @@ def process_srt_file(
                 try:
                     # Re-purpose translation service by swapping input/output
                     # We'll send Mandarin text and instruct to translate to English
+                    # Include the style parameter in the system message
+                    style_instruction = ""
+                    if style == "formal":
+                        style_instruction = " Use formal, literary language in the English translation."
+                    elif style == "conversational":
+                        style_instruction = " Use natural, conversational language in the English translation."
+                    elif style == "written":
+                        style_instruction = (
+                            " Use clear, written language suitable for reading in the English translation."
+                        )
+
                     response = translation_service.client.chat.completions.create(
                         model=translation_service.model,
                         response_format={"type": "json_object"},
                         messages=[
                             {
                                 "role": "system",
-                                "content": "You are a helpful assistant that translates Mandarin Chinese to English. "
-                                "Provide the translation with the original Chinese (hanzi), pinyin romanization, "
-                                "and the English translation. "
-                                "Respond with a JSON object with fields 'hanzi', 'pinyin', and 'english'.",
+                                "content": f"You are a helpful assistant that translates Mandarin Chinese to English. "
+                                f"Provide the translation with the original Chinese (hanzi), pinyin romanization, "
+                                f"and the English translation.{style_instruction} "
+                                f"Respond with a JSON object with fields 'hanzi', 'pinyin', and 'english'.",
                             },
                             {
                                 "role": "user",
@@ -1703,52 +1775,32 @@ def interactive_add(
     tags: str | None,
     source_lang: str | None,
     target_lang: str | None,
-    launch_anki: bool,
+    launch_anki: bool = True,
 ) -> None:
-    """Prompt for sentences interactively, using LanguageState for context-aware language detection."""
+    """Prompt for sentences interactively, using LanguageState for context-aware language detection.
+
+    Args:
+        deck: Name of the Anki deck to add the cards to
+        anki_client: AnkiClient instance
+        translation_service: TranslationService instance
+        audio_service: Audio service instance
+        style: Style of the translation
+        note_type: Note type to use. If None, will try to find a suitable one
+        dry_run: If True, don't actually add to Anki
+        verbose: If True, show more detailed output
+        debug: If True, log debug information
+        tags: Comma-separated list of tags to add to the note
+        source_lang: Optional source language code. If None, will detect automatically
+        target_lang: Optional target language code. If None, will be determined automatically
+        launch_anki: If True, attempt to launch Anki if not running. Default: True
+    """
     state = LanguageState()
 
-    # Get note type
-    config = load_config()
-    selected_note_type: str
+    # Launch Anki if needed
+    if launch_anki:
+        anki_client.launch_anki()
 
-    # Handle special 'default' value
-    if note_type == "default" and config.note_type:
-        selected_note_type = config.note_type
-    elif note_type:
-        selected_note_type = note_type
-    else:
-        note_types = find_suitable_note_types(anki_client)
-        if not note_types:
-            console.print("[bold red]Error: No suitable note types found[/bold red]")
-            return
-        if len(note_types) == 1:
-            note_type_tuple = note_types[0]
-            selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-            console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
-        else:
-            display_note_types(note_types, anki_client, is_chinese=True)
-
-            # Set default selection to the previously used note type if available
-            default_selection = 1
-            if config.note_type:
-                for i, (note_type_name, _) in enumerate(note_types, 1):
-                    if note_type_name == config.note_type:
-                        default_selection = i
-                        break
-
-            selection = IntPrompt.ask(
-                "[bold blue]Select a note type[/bold blue]",
-                choices=[str(i) for i in range(1, len(note_types) + 1)],
-                default=str(default_selection),
-            )
-            note_type_tuple = note_types[int(selection) - 1]
-            selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-
-        # Save the selected note type as the default for future use
-        config.note_type = selected_note_type
-        if not dry_run:
-            save_config(config)
+    selected_note_type = select_note_type(anki_client, note_type)
 
     # Get field names
     field_names = anki_client.get_field_names(selected_note_type)
@@ -1976,35 +2028,16 @@ def main(
     config = load_config()
     if deck == "default" and config.deck_name:
         deck = config.deck_name
-
-    if not deck:
-        decks = anki_client.get_deck_names()
-        if not decks:
-            console.print("[red]Error: No decks found in Anki[/red]")
+        console.print(f"[bold green]Using previously saved deck:[/bold green] {deck}")
+    elif deck:
+        console.print(f"[bold green]Using specified deck:[/bold green] {deck}")
+    else:
+        try:
+            # Use the select_deck function to handle deck selection
+            deck = select_deck(anki_client)
+        except Add2ankiError as e:
+            console.print(f"[red]Error: {e}[/red]")
             return
-        if len(decks) == 1:
-            deck = decks[0]
-            console.print(f"[bold green]Using deck:[/bold green] {deck}")
-        else:
-            console.print("\nAvailable decks:")
-            for i, d in enumerate(decks, 1):
-                console.print(f"{i}. {d}")
-            # Set default selection to the previously used deck if available
-            default_selection = None
-            if config.deck_name:
-                try:
-                    default_selection = decks.index(config.deck_name) + 1
-                except ValueError:
-                    default_selection = 1
-            else:
-                default_selection = 1
-            selection = IntPrompt.ask(
-                "Select deck", choices=[str(i) for i in range(1, len(decks) + 1)], default=str(default_selection)
-            )
-            deck = decks[int(selection) - 1]
-        # Save the selected deck as the default for future use
-        config.deck_name = deck
-        save_config(config)
 
     # Cast style to StyleType
     style_type = cast(StyleType, style)
