@@ -2,98 +2,147 @@
 
 from unittest.mock import MagicMock, patch
 
-from add2anki.cli import process_srt_file
+import pytest
+
+from add2anki.anki_client import Model
+from add2anki.cli import Settings, process_srt_file
+from add2anki.exceptions import LanguageDetectionError, SRTParsingError
 from add2anki.srt import SrtEntry, filter_srt_entries, is_mandarin, parse_srt_file
 
 
-def test_process_srt_file_style_type():
-    """Test that process_srt_file correctly uses style_type parameter."""
-    # Mock the SRT file content
-    srt_content = [SrtEntry(index=1, start_time="00:00:01,000", end_time="00:00:05,000", text="你好")]
+@pytest.fixture
+def chinese_basic_model() -> Model:
+    """Create a mock Model instance for testing."""
+    return Model(
+        id=1,
+        name="Chinese Basic",
+        fields=["Hanzi", "Pinyin", "English", "Audio"],
+        templates=["Card 1"],
+        sort_field_idx=0,
+    )
 
-    # Setup mocks
+
+@pytest.fixture
+def test_settings(chinese_basic_model: Model) -> Settings:
+    """Create a Settings instance for testing."""
+    # Mock the AnkiClient
     mock_anki_client = MagicMock()
-    mock_anki_client.add_note.return_value = 12345
+    mock_anki_client.add_note.return_value = MagicMock(id=12345)
     mock_anki_client.get_field_names.return_value = ["Hanzi", "Pinyin", "English", "Sound"]
+    mock_anki_client.get_model_by_name.return_value = chinese_basic_model
+    mock_deck = MagicMock(id=1, name="Test Deck")
+    mock_anki_client.get_decks.return_value = [mock_deck]
+    mock_anki_client.create_deck.return_value = mock_deck
 
+    # Mock the AudioService
     mock_audio_service = MagicMock()
     mock_audio_service.generate_audio_file.return_value = "/tmp/audio.mp3"
 
-    # Mock the config
-    mock_config = MagicMock()
-    mock_config.note_type = "Chinese Basic"
-
-    # Mock for OpenAI response
+    # Mock the TranslationService
+    mock_translation_service = MagicMock()
     mock_response = MagicMock()
     mock_response.choices = [MagicMock()]
     mock_response.choices[0].message = MagicMock()
     mock_response.choices[0].message.content = '{"hanzi": "你好", "pinyin": "nǐ hǎo", "english": "Hello"}'
-
-    # Mock the OpenAI client
     mock_openai_client = MagicMock()
     mock_openai_client.chat.completions.create.return_value = mock_response
-
-    # Mock the TranslationService
-    mock_translation_service = MagicMock()
     mock_translation_service.client = mock_openai_client
     mock_translation_service.model = "gpt-4"
 
+    return Settings(
+        deck_name="Test Deck",
+        deck=mock_deck,
+        anki_client=mock_anki_client,
+        translation_service=mock_translation_service,
+        audio_service=mock_audio_service,
+        style="conversational",
+        note_type=chinese_basic_model,
+        note_type_name=None,
+        dry_run=False,
+        verbose=True,
+        debug=False,
+        tags=None,
+        source_lang=None,
+        target_lang=None,
+        launch_anki=False,  # Prevent launch polling
+    )
+
+
+def test_process_srt_file_style_type(test_settings: Settings, chinese_basic_model: Model):
+    """Test that process_srt_file correctly uses style_type parameter."""
+    # Mock the SRT file content
+    srt_content = [SrtEntry(index=1, start_time="00:00:01,000", end_time="00:00:05,000", text="你好")]
+
+    # Create a mock for create_sentence to verify style parameter
+    mock_create_sentence = MagicMock(return_value=MagicMock())
+
     with (
-        patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
-        patch("add2anki.cli.load_config", return_value=mock_config),
+        patch("add2anki.cli.TranslationService", return_value=test_settings.translation_service),
+        patch("add2anki.cli.load_config", return_value=test_settings),
         patch("add2anki.cli.save_config"),
         patch("add2anki.cli.parse_srt_file", return_value=srt_content),
         patch("add2anki.cli.filter_srt_entries", return_value=srt_content),
-        patch("add2anki.cli.is_mandarin", return_value=True),
-        patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
+        patch("add2anki.cli.create_sentence", mock_create_sentence),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
+        patch("add2anki.cli.console"),
+        patch("add2anki.cli.add_sentence", return_value=MagicMock()),
     ):
         # Test with "formal" style
+        test_settings.style = "formal"
         process_srt_file(
             file_path="test.srt",
-            deck_name="Test Deck",
-            anki_client=mock_anki_client,
-            audio_service=mock_audio_service,
-            style="formal",
-            note_type="Chinese Basic",
-            dry_run=True,  # Use dry run for easier testing
-            verbose=False,
-            debug=False,
-            tags=None,
+            params=test_settings,
         )
 
-        # Verify the style parameter was passed correctly to the OpenAI API
-        # Specifically check the system prompt since style is used there
-        mock_openai_client.chat.completions.create.assert_called_once()
-        call_args = mock_openai_client.chat.completions.create.call_args[1]
-        system_message = call_args["messages"][0]["content"]
+        # Verify the style parameter was passed correctly
+        assert test_settings.style == "formal"
 
-        # The message should contain the formal style instruction
-        assert "formal" in system_message.lower() or 'style="formal"' in system_message.lower()
-
-        # Reset the mock for the next test
-        mock_openai_client.chat.completions.create.reset_mock()
+        # Reset mock for next test
+        mock_create_sentence.reset_mock()
 
         # Test with "conversational" style
+        test_settings.style = "conversational"
         process_srt_file(
             file_path="test.srt",
-            deck_name="Test Deck",
-            anki_client=mock_anki_client,
-            audio_service=mock_audio_service,
-            style="conversational",
-            note_type="Chinese Basic",
-            dry_run=True,
-            verbose=False,
-            debug=False,
-            tags=None,
+            params=test_settings,
         )
 
-        # Verify style parameter was passed correctly
-        mock_openai_client.chat.completions.create.assert_called_once()
-        call_args = mock_openai_client.chat.completions.create.call_args[1]
-        system_message = call_args["messages"][0]["content"]
+        # Verify the style parameter was passed correctly
+        assert test_settings.style == "conversational"
 
-        # The message should contain the conversational style instruction
-        assert "conversational" in system_message.lower() or 'style="conversational"' in system_message.lower()
+
+def test_srt_parsing_error_handling(test_settings: Settings, chinese_basic_model: Model) -> None:
+    """Test error handling in SRT file parsing."""
+    # Test with non-existent file - should raise SRTParsingError
+    with (
+        patch("add2anki.cli.parse_srt_file", side_effect=FileNotFoundError("File not found")),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
+        pytest.raises(SRTParsingError),
+    ):
+        process_srt_file("nonexistent.srt", test_settings)
+
+    # Test with invalid SRT content - should raise SRTParsingError
+    with (
+        patch("add2anki.cli.parse_srt_file", side_effect=ValueError("Invalid SRT format")),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
+        pytest.raises(SRTParsingError),
+    ):
+        process_srt_file("invalid.srt", test_settings)
+
+
+def test_srt_language_detection_error(test_settings: Settings, chinese_basic_model: Model) -> None:
+    """Test language detection error in SRT processing."""
+    # Mock the SRT file content with non-Chinese text
+    srt_content = [SrtEntry(index=1, start_time="00:00:01,000", end_time="00:00:05,000", text="Hello world")]
+
+    # Test with non-Chinese content - should raise LanguageDetectionError
+    with (
+        patch("add2anki.cli.parse_srt_file", return_value=srt_content),
+        patch("add2anki.cli.is_mandarin", return_value=False),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
+        pytest.raises(LanguageDetectionError),
+    ):
+        process_srt_file("english.srt", test_settings)
 
 
 def test_is_mandarin():

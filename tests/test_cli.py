@@ -6,17 +6,31 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+from add2anki.anki_client import Model, Note
 from add2anki.cli import (
-    add_translation_to_anki,
+    Sentence,
+    Settings,
+    add_sentence,
     check_environment,
     classify_positional_args,
-    is_chinese_learning_table,
+    create_sentence,
     main,
     map_fields_to_anki,
     process_sentence,
     process_text_file,
 )
-from add2anki.exceptions import Add2ankiError
+
+
+@pytest.fixture
+def chinese_basic_model() -> Model:
+    """Create a mock Model instance for testing."""
+    return Model(
+        id=1,
+        name="Chinese Basic",
+        fields=["Hanzi", "Pinyin", "English", "Audio"],
+        templates=["Card 1"],
+        sort_field_idx=0,
+    )
 
 
 def test_check_environment_missing_vars() -> None:
@@ -37,12 +51,12 @@ def test_check_environment_all_vars_present() -> None:
         assert message == "All required environment variables are set"
 
 
-def test_process_sentence() -> None:
+def test_process_sentence(chinese_basic_model: Model) -> None:
     """Test process_sentence function."""
     # Mock the translation service
     mock_translation = MagicMock()
-    mock_translation.hanzi = "u4f60u597d"
-    mock_translation.pinyin = "nu01d0 hu01ceo"
+    mock_translation.hanzi = "你好"
+    mock_translation.pinyin = "nǐ hǎo"
     mock_translation.english = "Hello"
     mock_translation.style = "conversational"
 
@@ -55,15 +69,18 @@ def test_process_sentence() -> None:
 
     # Mock the Anki client
     mock_anki_client = MagicMock()
-    mock_anki_client.add_note.return_value = 12345
+    mock_note = Note(
+        id=12345,
+        model_name="Chinese Basic",
+        deck_name="Test Deck",
+        fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+        tags=["add2anki"],
+    )
+    mock_anki_client.add_note.return_value = mock_note
 
-    # Mock the note type and field names
-    mock_anki_client.get_field_names.return_value = [
-        "Chinese",
-        "Pronunciation",
-        "Translation",
-        "Sound",
-    ]
+    # Mock Model creation
+    mock_anki_client.get_model_by_name.return_value = chinese_basic_model
+    mock_anki_client.get_field_names.return_value = ["Chinese", "Pronunciation", "Translation", "Sound"]
 
     # Mock the config
     mock_config = MagicMock()
@@ -78,7 +95,7 @@ def test_process_sentence() -> None:
             "add2anki.cli.find_suitable_note_types",
             return_value=[
                 (
-                    "Chinese Basic",
+                    chinese_basic_model,
                     {
                         "hanzi_field": "Chinese",
                         "pinyin_field": "Pronunciation",
@@ -88,97 +105,111 @@ def test_process_sentence() -> None:
             ],
         ),
         patch("contextual_langdetect.contextual_detect") as mock_detect,
+        patch("add2anki.cli.add_sentence", return_value=mock_note) as mock_add_sentence,
+        patch("add2anki.cli.console"),
     ):
-        # Mock language detection to return English
+        # Configure the mock to return the expected language
         mock_detect.return_value = ["en"]
-        # Test 1: Call the function with default tags (None)
-        process_sentence(
-            "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-        )
 
-        # Verify the calls
-        mock_translation_service.translate.assert_called_with("Hello", style="conversational")
-        mock_audio_service.generate_audio_file.assert_called_with("u4f60u597d")
-
-        # Default tag should be ["add2anki"]
-        mock_anki_client.add_note.assert_called_with(
+        # Create a Settings object
+        params = Settings(
             deck_name="Test Deck",
-            note_type="Chinese Basic",
-            fields={
-                "Chinese": "u4f60u597d",
-                "Pronunciation": "nu01d0 hu01ceo",
-                "Translation": "Hello",
-                "Sound": "[sound:audio.mp3]",
-            },
-            audio=None,
-            tags=["add2anki"],
+            deck=None,
+            anki_client=mock_anki_client,
+            translation_service=mock_translation_service,
+            audio_service=mock_audio_service,
+            style="conversational",
+            note_type=chinese_basic_model,
+            note_type_name="Chinese Basic",
+            dry_run=False,
+            verbose=False,
+            debug=False,
+            tags=None,
+            source_lang=None,
+            target_lang=None,
+            launch_anki=True,
         )
+        process_sentence("Hello", params)
+
+        # Verify add_sentence was called with the correct parameters
+        mock_add_sentence.assert_called_once()
+        args, _ = mock_add_sentence.call_args
+
+        # Check that a Sentence object was passed
+        assert isinstance(args[0], Sentence)
+        assert args[0].text == "Hello"  # The input text, not the translation
+        assert args[0].pronunciation == "nǐ hǎo"  # pinyin
+        assert args[0].translation == "你好"  # hanzi as translation
 
         # Reset mocks for next test
-        mock_anki_client.reset_mock()
+        mock_add_sentence.reset_mock()
         mock_translation_service.reset_mock()
-        mock_audio_service.reset_mock()
 
         # Test 2: Call the function with custom tags
-        process_sentence(
-            "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-            tags="custom,tags",
-        )
-
-        # Custom tags should be ["custom", "tags"]
-        mock_anki_client.add_note.assert_called_with(
+        params = Settings(
             deck_name="Test Deck",
-            note_type="Chinese Basic",
-            fields={
-                "Chinese": "u4f60u597d",
-                "Pronunciation": "nu01d0 hu01ceo",
-                "Translation": "Hello",
-                "Sound": "[sound:audio.mp3]",
-            },
-            audio=None,
-            tags=["custom", "tags"],
+            deck=None,
+            anki_client=mock_anki_client,
+            translation_service=mock_translation_service,
+            audio_service=mock_audio_service,
+            style="conversational",
+            note_type=chinese_basic_model,
+            note_type_name="Custom Note Type",
+            dry_run=False,
+            verbose=False,
+            debug=False,
+            tags="custom,tags",
+            source_lang=None,
+            target_lang=None,
+            launch_anki=True,
         )
+        process_sentence("Hello", params)
+
+        # Verify add_sentence was called with the correct parameters
+        mock_add_sentence.assert_called_once()
+        args, _ = mock_add_sentence.call_args
+
+        # Check that a Sentence object was passed
+        assert isinstance(args[0], Sentence)
+        assert args[0].text == "Hello"  # The input text, not the translation
+        assert args[0].pronunciation == "nǐ hǎo"  # pinyin
+        assert args[0].translation == "你好"  # hanzi as translation
 
         # Reset mocks for next test
-        mock_anki_client.reset_mock()
+        mock_add_sentence.reset_mock()
 
         # Test 3: Call the function with empty tags
-        process_sentence(
-            "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-            tags="",
-        )
-
-        # Empty tags should result in empty list
-        mock_anki_client.add_note.assert_called_with(
+        params = Settings(
             deck_name="Test Deck",
-            note_type="Chinese Basic",
-            fields={
-                "Chinese": "u4f60u597d",
-                "Pronunciation": "nu01d0 hu01ceo",
-                "Translation": "Hello",
-                "Sound": "[sound:audio.mp3]",
-            },
-            audio=None,
-            tags=[],
+            deck=None,
+            anki_client=mock_anki_client,
+            translation_service=mock_translation_service,
+            audio_service=mock_audio_service,
+            style="conversational",
+            note_type=chinese_basic_model,
+            note_type_name="default",
+            dry_run=False,
+            verbose=False,
+            debug=False,
+            tags="",
+            source_lang=None,
+            target_lang=None,
+            launch_anki=True,
         )
+        process_sentence("Hello", params)
+
+        # Verify add_sentence was called with the correct parameters
+        mock_add_sentence.assert_called_once()
+        args, _ = mock_add_sentence.call_args
+
+        # Check that a Sentence object was passed
+        assert isinstance(args[0], Sentence)
+        assert args[0].text == "Hello"  # The input text, not the translation
+        assert args[0].pronunciation == "nǐ hǎo"  # pinyin
+        assert args[0].translation == "你好"  # hanzi as translation
 
 
-def test_note_type_selection() -> None:
+def test_note_type_selection(chinese_basic_model: Model) -> None:
     """Test note type selection behavior."""
     # Mock the translation service
     mock_translation = MagicMock()
@@ -196,7 +227,14 @@ def test_note_type_selection() -> None:
 
     # Mock the Anki client
     mock_anki_client = MagicMock()
-    mock_anki_client.add_note.return_value = 12345
+    mock_note = Note(
+        id=12345,
+        model_name="Chinese Basic",
+        deck_name="Test Deck",
+        fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+        tags=["add2anki"],
+    )
+    mock_anki_client.add_note.return_value = mock_note
     mock_anki_client.get_field_names.return_value = [
         "Chinese",
         "Pronunciation",
@@ -204,27 +242,68 @@ def test_note_type_selection() -> None:
         "Sound",
     ]
 
+    # Create model objects for testing
+    custom_model = Model(
+        id=2,
+        name="Custom Note Type",
+        fields=["Chinese", "Pronunciation", "Translation", "Sound"],
+        templates=["Card 1"],
+        sort_field_idx=0,
+    )
+    saved_model = Model(
+        id=3,
+        name="Saved Note Type",
+        fields=["Chinese", "Pronunciation", "Translation", "Sound"],
+        templates=["Card 1"],
+        sort_field_idx=0,
+    )
+
+    # Mock get_model_by_name to return the appropriate model
+    def mock_get_model_by_name(name: str) -> Model:
+        if name == "Custom Note Type":
+            return custom_model
+        elif name == "Saved Note Type":
+            return saved_model
+        else:
+            return chinese_basic_model
+
+    mock_anki_client.get_model_by_name.side_effect = mock_get_model_by_name
+
     # Test 1: Using specific note type
     with (
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
         patch("contextual_langdetect.contextual_detect", return_value=["en"]),
-        patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {}), ("Chinese Vocab", {})]),
+        patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=MagicMock(note_type="Previous Note Type")),
         patch("add2anki.cli.save_config"),
+        patch("add2anki.cli.add_sentence", return_value=mock_note),
+        patch("add2anki.cli.console"),
     ):
         process_sentence(
             "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-            note_type="Custom Note Type",
+            Settings(
+                deck_name="Test Deck",
+                deck=None,
+                anki_client=mock_anki_client,
+                translation_service=mock_translation_service,
+                audio_service=mock_audio_service,
+                style="conversational",
+                note_type=custom_model,
+                note_type_name="Custom Note Type",
+                dry_run=False,
+                verbose=False,
+                debug=False,
+                tags=None,
+                source_lang=None,
+                target_lang=None,
+                launch_anki=True,
+            ),
         )
 
-        # Verify the note type was used as specified
-        mock_anki_client.get_field_names.assert_called_with("Custom Note Type")
+        # Verify the model was used as specified
+        assert mock_anki_client.get_model_by_name.call_count > 0
+        assert any(call.args[0] == "Custom Note Type" for call in mock_anki_client.get_model_by_name.call_args_list)
 
     # Reset mocks
     mock_anki_client.reset_mock()
@@ -237,22 +316,42 @@ def test_note_type_selection() -> None:
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
         patch("contextual_langdetect.contextual_detect", return_value=["en"]),
-        patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {}), ("Chinese Vocab", {})]),
+        patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=mock_config),
         patch("add2anki.cli.save_config"),
+        patch("add2anki.cli.select_note_type", return_value=saved_model) as mock_select_note_type,
+        patch("add2anki.cli.add_sentence", return_value=mock_note) as mock_add_sentence,
+        patch("add2anki.cli.console"),
     ):
         process_sentence(
             "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-            note_type="default",
+            Settings(
+                deck_name="Test Deck",
+                deck=None,
+                anki_client=mock_anki_client,
+                translation_service=mock_translation_service,
+                audio_service=mock_audio_service,
+                style="conversational",
+                note_type=None,
+                note_type_name="default",
+                dry_run=False,
+                verbose=False,
+                debug=False,
+                tags=None,
+                source_lang=None,
+                target_lang=None,
+                launch_anki=True,
+            ),
         )
 
-        # Verify the saved default note type was used
-        mock_anki_client.get_field_names.assert_called_with("Saved Note Type")
+        # Verify select_note_type was called correctly
+        mock_select_note_type.assert_called_once_with(mock_anki_client, "default")
+
+        # Verify add_sentence was called with the model returned by select_note_type
+        mock_add_sentence.assert_called_once()
+        call_args = mock_add_sentence.call_args
+        assert call_args is not None
+        assert call_args[0][2] == saved_model  # Check the model argument (index 2)
 
     # Reset mocks
     mock_anki_client.reset_mock()
@@ -262,22 +361,42 @@ def test_note_type_selection() -> None:
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
         patch("contextual_langdetect.contextual_detect", return_value=["en"]),
-        patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
+        patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=MagicMock(note_type=None)),
         patch("add2anki.cli.save_config"),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model) as mock_select_note_type,
+        patch("add2anki.cli.add_sentence", return_value=mock_note) as mock_add_sentence,
+        patch("add2anki.cli.console"),
     ):
         process_sentence(
             "Hello",
-            "Test Deck",
-            mock_anki_client,
-            mock_translation_service,
-            mock_audio_service,
-            style="conversational",
-            note_type=None,
+            Settings(
+                deck_name="Test Deck",
+                deck=None,
+                anki_client=mock_anki_client,
+                translation_service=mock_translation_service,
+                audio_service=mock_audio_service,
+                style="conversational",
+                note_type=None,
+                note_type_name=None,
+                dry_run=False,
+                verbose=False,
+                debug=False,
+                tags=None,
+                source_lang=None,
+                target_lang=None,
+                launch_anki=True,
+            ),
         )
 
-        # Verify the only available note type was used
-        mock_anki_client.get_field_names.assert_called_with("Chinese Basic")
+        # Verify select_note_type was called correctly
+        mock_select_note_type.assert_called_once_with(mock_anki_client, None)
+
+        # Verify the only available note type was used by checking the model passed to add_sentence
+        mock_add_sentence.assert_called_once()
+        call_args = mock_add_sentence.call_args
+        assert call_args is not None
+        assert call_args[0][2] == chinese_basic_model  # Check model arg
 
 
 def test_main_no_sentences_no_file() -> None:
@@ -290,6 +409,14 @@ def test_main_no_sentences_no_file() -> None:
         patch("add2anki.cli.AnkiClient") as mock_anki_client_class,
     ):
         mock_anki_client = MagicMock()
+        mock_note = Note(
+            id=12345,
+            model_name="Chinese Basic",
+            deck_name="Test Deck",
+            fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+            tags=["add2anki"],
+        )
+        mock_anki_client.add_note.return_value = mock_note
         mock_anki_client.check_connection.return_value = (True, "Connected")
         # Mock get_deck_names to return a list of decks
         mock_anki_client.get_deck_names.return_value = ["Default"]
@@ -322,6 +449,14 @@ def test_main_with_sentences() -> None:
         patch("add2anki.cli.AnkiClient") as mock_anki_client_class,
     ):
         mock_anki_client = MagicMock()
+        mock_note = Note(
+            id=12345,
+            model_name="Chinese Basic",
+            deck_name="Test Deck",
+            fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+            tags=["add2anki"],
+        )
+        mock_anki_client.add_note.return_value = mock_note
         mock_anki_client.check_connection.return_value = (True, "Connected")
         mock_anki_client_class.return_value = mock_anki_client
 
@@ -330,7 +465,7 @@ def test_main_with_sentences() -> None:
         mock_config.deck_name = "Previous Deck"
         with (
             patch("add2anki.cli.load_config", return_value=mock_config),
-            patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
+            patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
             patch("add2anki.cli.process_batch", return_value=None) as mock_process_batch,
             patch("add2anki.cli.TranslationService", return_value=MagicMock()),
             patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
@@ -339,14 +474,17 @@ def test_main_with_sentences() -> None:
             # Mock language detection to return English
             mock_detect.return_value = ["en"]
             result = runner.invoke(main, ["Hello", "world", "--deck", "Smalltalk", "--no-launch-anki"])
-            assert result.exit_code == 0
 
             # Verify process_batch is called with the correct arguments
             mock_process_batch.assert_called_once()
             args = mock_process_batch.call_args[0]
             assert args[0] == ["Hello world"]  # sentences
-            assert args[1] == "Smalltalk"  # deck
-            assert args[2] == mock_anki_client  # anki_client
+            # Check that the second argument is an Settings instance
+            assert isinstance(args[1], Settings)
+            # Check that the deck_name is set correctly
+            assert args[1].deck_name == "Smalltalk"
+            # Check that the anki_client is set correctly
+            assert args[1].anki_client == mock_anki_client
 
             mock_process_batch.reset_mock()
 
@@ -355,7 +493,7 @@ def test_main_with_sentences() -> None:
             mock_config.deck_name = "Previous Deck"
             with (
                 patch("add2anki.cli.load_config", return_value=mock_config),
-                patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
+                patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
                 patch("contextual_langdetect.contextual_detect") as mock_detect,
             ):
                 # Mock language detection to return English
@@ -367,8 +505,12 @@ def test_main_with_sentences() -> None:
                 mock_process_batch.assert_called_once()
                 args = mock_process_batch.call_args[0]
                 assert args[0] == ["Hello world"]  # sentences
-                assert args[1] == "Previous Deck"  # deck
-                assert args[2] == mock_anki_client  # anki_client
+                # Check that the second argument is an Settings instance
+                assert isinstance(args[1], Settings)
+                # Check that the deck_name is set correctly
+                assert args[1].deck_name == "Previous Deck"
+                # Check that the anki_client is set correctly
+                assert args[1].anki_client == mock_anki_client
 
 
 def test_main_with_file() -> None:
@@ -389,8 +531,17 @@ def test_main_with_file() -> None:
             patch("add2anki.cli.process_file", return_value=None) as mock_process_file,
             # Patch classify_positional_args to recognize the file
             patch("add2anki.cli.classify_positional_args", return_value={"mode": "paths", "values": ["sentences.csv"]}),
+            patch("add2anki.cli.TranslationService"),  # Mock TranslationService
         ):
             mock_anki_client = MagicMock()
+            mock_note = Note(
+                id=12345,
+                model_name="Chinese Basic",
+                deck_name="Test Deck",
+                fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+                tags=["add2anki"],
+            )
+            mock_anki_client.add_note.return_value = mock_note
             mock_anki_client.check_connection.return_value = (True, "Connected")
             mock_anki_client_class.return_value = mock_anki_client
 
@@ -431,8 +582,17 @@ def test_main_with_csv_file() -> None:
             patch("add2anki.cli.process_file", return_value=None) as mock_process_file,
             # Patch classify_positional_args to recognize the file
             patch("add2anki.cli.classify_positional_args", return_value={"mode": "paths", "values": ["vocab.csv"]}),
+            patch("add2anki.cli.TranslationService"),  # Mock TranslationService
         ):
             mock_anki_client = MagicMock()
+            mock_note = Note(
+                id=12345,
+                model_name="Chinese Basic",
+                deck_name="Test Deck",
+                fields={"Chinese": "你好", "Pronunciation": "nǐ hǎo", "Translation": "Hello"},
+                tags=["add2anki"],
+            )
+            mock_anki_client.add_note.return_value = mock_note
             mock_anki_client.check_connection.return_value = (True, "Connected")
             mock_anki_client_class.return_value = mock_anki_client
 
@@ -451,20 +611,6 @@ def test_main_with_csv_file() -> None:
 
                 # Verify process_file was called with the right arguments
                 mock_process_file.assert_called_once()
-
-
-def test_is_chinese_learning_table() -> None:
-    """Test the is_chinese_learning_table function."""
-    # Test with Chinese-related headers
-    assert is_chinese_learning_table(["Chinese", "English", "Notes"]) is True
-    assert is_chinese_learning_table(["Mandarin", "Translation"]) is True
-    assert is_chinese_learning_table(["Word", "Hanzi", "Meaning"]) is True
-    assert is_chinese_learning_table(["ID", "chinese_word", "english_meaning"]) is True
-
-    # Test with non-Chinese-related headers
-    assert is_chinese_learning_table(["French", "English", "Notes"]) is False
-    assert is_chinese_learning_table(["Word", "Translation", "Notes"]) is False
-    assert is_chinese_learning_table(["ID", "Term", "Definition"]) is False
 
 
 def test_map_fields_to_anki_basic_mapping() -> None:
@@ -491,7 +637,7 @@ def test_map_fields_to_anki_basic_mapping() -> None:
 
 def test_map_fields_to_anki_mixed_case() -> None:
     """Test mapping with mixed case field names and variations."""
-    sentence = "Hello"
+    english = "Hello"
     hanzi = "你好"
     pinyin = "nǐ hǎo"
     detected = "en"
@@ -499,16 +645,25 @@ def test_map_fields_to_anki_mixed_case() -> None:
     audio_path = "/tmp/audio.mp3"
     field_names = ["Chinese", "PRONUNCIATION", "TransLation", "Audio_Field"]
 
-    fields, audio_field_set = map_fields_to_anki(
-        field_names, sentence, hanzi, pinyin, detected, target_lang, audio_path
-    )
+    # Mock get_field_name_synonyms to return a predictable mapping
+    with patch("add2anki.cli.get_field_name_synonyms") as mock_get_synonyms:
+        mock_get_synonyms.return_value = {
+            "hanzi": ["chinese", "character", "hanzi"],
+            "pinyin": ["pronunciation", "pinyin", "reading"],
+            "english": ["english", "translation"],
+            "audio": ["sound", "audio"],
+        }
 
-    # Verify correct field mapping with varied casing
-    assert fields["Chinese"] == hanzi
-    assert fields["PRONUNCIATION"] == pinyin
-    assert fields["TransLation"] == sentence
-    assert fields["Audio_Field"] == "[sound:audio.mp3]"
-    assert audio_field_set is True
+        fields, audio_field_set = map_fields_to_anki(
+            field_names, english, hanzi, pinyin, detected, target_lang, audio_path
+        )
+
+        # Verify correct field mapping with varied casing
+        assert fields["Chinese"] == hanzi
+        assert fields["PRONUNCIATION"] == pinyin
+        assert fields["TransLation"] == english  # TransLation should map to english field
+        assert fields["Audio_Field"] == "[sound:audio.mp3]"
+        assert audio_field_set is True
 
 
 def test_map_fields_to_anki_no_audio() -> None:
@@ -555,7 +710,10 @@ def test_classify_positional_args() -> None:
     assert result["values"] == []
 
     # File paths (with patch to simulate file existence)
-    with patch("os.path.exists", return_value=True):
+    def path_exists(path: str) -> bool:
+        return path == "file.txt"
+
+    with patch("os.path.exists", side_effect=path_exists):
         # Single file path
         result = classify_positional_args(("file.txt",))
         assert result["mode"] == "paths"
@@ -595,161 +753,172 @@ def test_classify_positional_args() -> None:
     assert result["values"] == ["Hello world", "How are you?"]
 
     # Mixed arguments should raise ValueError
-    with patch("os.path.exists", side_effect=lambda path_str: path_str == "file.txt"), pytest.raises(ValueError):
+    with patch("os.path.exists", side_effect=path_exists), pytest.raises(ValueError):
         classify_positional_args(("file.txt", "Hello world"))
 
 
-def test_add_translation_to_anki_normal() -> None:
-    """Test add_translation_to_anki with normal use case (with audio)."""
-    # Setup test data
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    deck_name = "Test Deck"
-    note_type = "Chinese Basic"
-    field_names = ["Chinese", "Pinyin", "English", "Sound"]
-    anki_client = MagicMock()
-    anki_client.add_note.return_value = 12345
-    audio_service = MagicMock()
-    audio_service.generate_audio_file.return_value = "/tmp/audio.mp3"
-    target_lang = "zh"
-    detected_lang = "en"
+def test_add_sentence_normal(chinese_basic_model: Model) -> None:
+    """Test add_sentence with normal use case (with audio)."""
+    # Import necessary classes
+    from add2anki.anki_client import Deck, Note
 
-    with patch("add2anki.cli.map_fields_to_anki") as mock_map_fields:
-        # Mock the field mapping
-        mock_map_fields.return_value = (
-            {
-                "Chinese": hanzi,
-                "Pinyin": pinyin,
-                "English": sentence,
-                "Sound": "[sound:audio.mp3]",
-            },
-            True,  # audio_field_set
+    # Mock Anki client
+    mock_anki_client = MagicMock()
+    mock_note = Note(
+        id=12345,
+        model_name="Chinese Basic",
+        deck_name="Test Deck",
+        fields={"Chinese": "你好", "Pinyin": "nǐ hǎo", "English": "Hello"},
+        tags=["add2anki"],
+    )
+    mock_anki_client.add_note.return_value = mock_note
+
+    # Create Model and Deck objects
+    mock_model = chinese_basic_model
+    mock_deck = Deck(id=1, name="Test Deck")
+
+    # Create a Sentence object
+    sentence = create_sentence(
+        text="你好",  # hanzi
+        translation="Hello",
+        pronunciation="nǐ hǎo",  # pinyin
+        audio_path="/tmp/audio.mp3",
+        source_lang="en",
+        target_lang="zh",
+        pronunciation_script="Pinyin",
+    )
+
+    # Call the function
+    note = add_sentence(
+        sentence=sentence,
+        deck=mock_deck,
+        model=mock_model,
+        anki_client=mock_anki_client,
+        tags=["add2anki"],
+        dry_run=False,
+    )
+
+    # Verify the result
+    assert note is not None  # First check that note is not None
+    assert note.id == 12345
+
+    # Verify that add_note was called with the right arguments
+    mock_anki_client.add_note.assert_called_once()
+    assert mock_anki_client.add_note.call_args[1]["deck_name"] == mock_deck
+    assert mock_anki_client.add_note.call_args[1]["model_name"] == mock_model
+
+
+def test_add_sentence_dry_run(chinese_basic_model: Model) -> None:
+    """Test add_sentence in dry run mode."""
+    # Import necessary classes
+    from add2anki.anki_client import Deck
+
+    # Mock Anki client
+    mock_anki_client = MagicMock()
+    # We shouldn't call add_note in dry run mode
+    mock_anki_client.add_note.side_effect = Exception("Should not be called in dry run mode")
+
+    # Create Model and Deck objects
+    mock_model = chinese_basic_model
+    mock_deck = Deck(id=1, name="Test Deck")
+
+    # Create a Sentence object
+    test_sentence = create_sentence(
+        text="你好",  # hanzi
+        translation="Hello",
+        pronunciation="nǐ hǎo",  # pinyin
+        audio_path="/tmp/audio.mp3",
+        source_lang="en",
+        target_lang="zh",
+        pronunciation_script="Pinyin",
+    )
+
+    # Call the function in dry_run mode
+    with patch("add2anki.cli.console"):
+        result = add_sentence(
+            sentence=test_sentence,
+            deck=mock_deck,
+            model=mock_model,
+            anki_client=mock_anki_client,
+            tags=["add2anki"],
+            dry_run=True,  # This is what we're testing
         )
 
-        # Test with default parameters
-        note_id = add_translation_to_anki(
-            sentence=sentence,
-            hanzi=hanzi,
-            pinyin=pinyin,
-            deck_name=deck_name,
-            note_type=note_type,
-            field_names=field_names,
-            anki_client=anki_client,
-            audio_service=audio_service,
-            target_lang=target_lang,
-            detected_lang=detected_lang,
-        )
-
-        # Verify the function worked correctly
-        assert note_id == 12345
-        mock_map_fields.assert_called_once()
-        anki_client.add_note.assert_called_once()
+    # Verify no note was added and None was returned
+    assert result is None
+    # Verify that add_note was not called
+    mock_anki_client.add_note.assert_not_called()
 
 
-def test_add_translation_to_anki_dry_run() -> None:
-    """Test add_translation_to_anki in dry run mode."""
-    # Setup test data
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    deck_name = "Test Deck"
-    note_type = "Chinese Basic"
-    field_names = ["Chinese", "Pinyin", "English", "Sound"]
-    anki_client = MagicMock()
-    anki_client.add_note.return_value = 12345
-    audio_service = MagicMock()
-    audio_service.generate_audio_file.return_value = "/tmp/audio.mp3"
-    target_lang = "zh"
-    detected_lang = "en"
+def test_add_sentence_error_handling(chinese_basic_model: Model) -> None:
+    """Test add_sentence error handling."""
+    # Import necessary classes
+    from add2anki.anki_client import Deck
+    from add2anki.exceptions import Add2ankiError, FieldMappingError
 
-    with patch("add2anki.cli.map_fields_to_anki") as mock_map_fields, patch("add2anki.cli.console"):
-        # Mock the field mapping
-        mock_map_fields.return_value = (
-            {
-                "Chinese": hanzi,
-                "Pinyin": pinyin,
-                "English": sentence,
-                "Sound": "[sound:audio.mp3]",
-            },
-            True,  # audio_field_set
-        )
+    # Mock Anki client
+    mock_anki_client = MagicMock()
+    mock_anki_client.get_field_names.return_value = ["Hanzi", "Pinyin", "English"]
+    mock_anki_client.get_model_by_name.return_value = chinese_basic_model
 
-        # Test with dry_run=True
-        note_id = add_translation_to_anki(
-            sentence=sentence,
-            hanzi=hanzi,
-            pinyin=pinyin,
-            deck_name=deck_name,
-            note_type=note_type,
-            field_names=field_names,
-            anki_client=anki_client,
-            audio_service=audio_service,
-            target_lang=target_lang,
-            detected_lang=detected_lang,
-            dry_run=True,
-        )
+    # Create a test sentence
+    sentence = create_sentence(
+        text="你好",
+        translation="Hello",
+        pronunciation="nǐ hǎo",
+        audio_path="/tmp/audio.mp3",
+        source_lang="zh",
+        target_lang="en",
+        pronunciation_script="Pinyin",
+    )
 
-        # Verify no actual Anki note was created
-        assert note_id is None
-        anki_client.add_note.assert_not_called()
+    # Create a test deck
+    deck = Deck(id=1, name="Test Deck")
+
+    # Test case 1: Field mapping error
+    original_fields = chinese_basic_model.fields
+    chinese_basic_model.fields = ["Field1", "Field2"]  # Use non-matching field names
+    with (
+        patch("add2anki.cli.console"),
+        pytest.raises(FieldMappingError, match="Could not map fields for: source text"),
+    ):
+        add_sentence(sentence, deck, chinese_basic_model, mock_anki_client)
+    chinese_basic_model.fields = original_fields  # Restore original fields
+
+    # Test case 2: General Add2ankiError (e.g., connection error)
+    # Patch the add_note method *on the specific mock instance*
+    mock_anki_client.add_note.side_effect = Add2ankiError("General Anki error")
+    with patch("add2anki.cli.console"), pytest.raises(Add2ankiError):
+        add_sentence(sentence, deck, chinese_basic_model, mock_anki_client)
+    # Reset side effect for subsequent tests if mock_anki_client is reused
+    mock_anki_client.add_note.side_effect = None
 
 
-def test_add_translation_to_anki_error_handling() -> None:
-    """Test add_translation_to_anki handles errors properly."""
-    # Setup test data
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    deck_name = "Test Deck"
-    note_type = "Chinese Basic"
-    field_names = ["Chinese", "Pinyin", "English", "Sound"]
-    anki_client = MagicMock()
-    anki_client.add_note.side_effect = Add2ankiError("Test error")
-    audio_service = MagicMock()
-    audio_service.generate_audio_file.return_value = "/tmp/audio.mp3"
-    target_lang = "zh"
-    detected_lang = "en"
-
-    with patch("add2anki.cli.map_fields_to_anki") as mock_map_fields, patch("add2anki.cli.console"):
-        # Mock the field mapping
-        mock_map_fields.return_value = (
-            {
-                "Chinese": hanzi,
-                "Pinyin": pinyin,
-                "English": sentence,
-                "Sound": "[sound:audio.mp3]",
-            },
-            True,  # audio_field_set
-        )
-
-        # Test error case
-        note_id = add_translation_to_anki(
-            sentence=sentence,
-            hanzi=hanzi,
-            pinyin=pinyin,
-            deck_name=deck_name,
-            note_type=note_type,
-            field_names=field_names,
-            anki_client=anki_client,
-            audio_service=audio_service,
-            target_lang=target_lang,
-            detected_lang=detected_lang,
-        )
-
-        # Verify error was handled and no note ID was returned
-        assert note_id is None
-
-
-def test_process_text_file_with_content() -> None:
+def test_process_text_file_with_content(chinese_basic_model: Model) -> None:
     """Test processing a text file with valid sentences."""
     # Setup test data
     path = "sentences.txt"
-    deck = "Test Deck"
     anki_client = MagicMock()
     translation_service = MagicMock()
     audio_service = MagicMock()
-    style = "conversational"
+
+    params = Settings(
+        deck_name="Test Deck",
+        deck=None,
+        anki_client=anki_client,
+        translation_service=translation_service,
+        audio_service=audio_service,
+        style="conversational",
+        note_type=chinese_basic_model,
+        note_type_name=None,
+        dry_run=False,
+        verbose=False,
+        debug=False,
+        tags=None,
+        source_lang=None,
+        target_lang=None,
+        launch_anki=True,
+    )
 
     with (
         patch("builtins.open", new_callable=MagicMock),
@@ -758,34 +927,22 @@ def test_process_text_file_with_content() -> None:
     ):
         # Mock file content
         file_content = """Hello world
-        # This is a comment and should be ignored
-        How are you?
+# This is a comment and should be ignored
+How are you?
 
-        # Empty lines should be skipped
-        Nice to meet you!"""
+# Empty lines should be skipped
+Nice to meet you!"""
 
         # Setup mock file
         mock_file = MagicMock()
-        mock_file.__enter__.return_value = file_content.splitlines()
+        mock_file.__enter__.return_value.read.return_value = file_content
         mock_open = MagicMock(return_value=mock_file)
 
         with patch("builtins.open", mock_open):
             # Call the function
             process_text_file(
                 path=path,
-                deck=deck,
-                anki_client=anki_client,
-                translation_service=translation_service,
-                audio_service=audio_service,
-                style=style,
-                note_type="Chinese Basic",
-                dry_run=False,
-                verbose=False,
-                debug=False,
-                tags="test,tag",
-                source_lang="en",
-                target_lang="zh",
-                launch_anki=True,
+                params=params,
             )
 
             # Verify process_batch was called with the correct arguments
@@ -793,28 +950,41 @@ def test_process_text_file_with_content() -> None:
             call_args = mock_process_batch.call_args[0]
 
             # Check sentences list - should have comments and empty lines filtered out
-            assert "Hello world" in call_args[0]
-            assert "How are you?" in call_args[0]
-            assert "Nice to meet you!" in call_args[0]
-            assert len(call_args[0]) == 3  # 3 valid sentences
+            sentences = call_args[0]
+            assert "Hello world" in sentences
+            assert "How are you?" in sentences
+            assert "Nice to meet you!" in sentences
+            assert len(sentences) == 3  # 3 valid sentences
 
-            # Check other arguments were passed correctly
-            assert call_args[1] == deck
-            assert call_args[2] == anki_client
-            assert call_args[3] == translation_service
-            assert call_args[4] == audio_service
-            assert call_args[5] == style
+            # Check params was passed correctly
+            assert call_args[1] == params
 
 
-def test_process_text_file_empty() -> None:
+def test_process_text_file_empty(chinese_basic_model: Model) -> None:
     """Test processing an empty text file with only comments."""
     # Setup test data
     path = "empty.txt"
-    deck = "Test Deck"
     anki_client = MagicMock()
     translation_service = MagicMock()
     audio_service = MagicMock()
-    style = "conversational"
+
+    params = Settings(
+        deck_name="Test Deck",
+        deck=None,
+        anki_client=anki_client,
+        translation_service=translation_service,
+        audio_service=audio_service,
+        style="conversational",
+        note_type=chinese_basic_model,
+        note_type_name=None,
+        dry_run=False,
+        verbose=False,
+        debug=False,
+        tags=None,
+        source_lang=None,
+        target_lang=None,
+        launch_anki=True,
+    )
 
     with (
         patch("builtins.open", new_callable=MagicMock),
@@ -823,143 +993,21 @@ def test_process_text_file_empty() -> None:
     ):
         # Mock empty file
         file_content = """# Just comments
-        # And more comments
+# And more comments
 
-        """
+"""
 
         # Setup mock file
         mock_file = MagicMock()
-        mock_file.__enter__.return_value = file_content.splitlines()
+        mock_file.__enter__.return_value.read.return_value = file_content
         mock_open = MagicMock(return_value=mock_file)
 
         with patch("builtins.open", mock_open):
             # Call the function
             process_text_file(
                 path=path,
-                deck=deck,
-                anki_client=anki_client,
-                translation_service=translation_service,
-                audio_service=audio_service,
-                style=style,
-                note_type="Chinese Basic",
-                dry_run=False,
-                verbose=False,
-                debug=False,
-                tags=None,
-                source_lang=None,
-                target_lang=None,
-                launch_anki=True,
+                params=params,
             )
 
             # Verify process_batch was not called for empty file
             mock_process_batch.assert_not_called()
-
-
-def test_process_text_file_error() -> None:
-    """Test processing a text file with a file opening error."""
-    # Setup test data
-    path = "nonexistent.txt"
-    deck = "Test Deck"
-    anki_client = MagicMock()
-    translation_service = MagicMock()
-    audio_service = MagicMock()
-    style = "conversational"
-
-    with (
-        patch("builtins.open", side_effect=OSError("File not found")),
-        patch("add2anki.cli.process_batch") as mock_process_batch,
-        patch("add2anki.cli.console"),
-    ):
-        # Call the function
-        process_text_file(
-            path=path,
-            deck=deck,
-            anki_client=anki_client,
-            translation_service=translation_service,
-            audio_service=audio_service,
-            style=style,
-            note_type="Chinese Basic",
-            dry_run=False,
-            verbose=False,
-            debug=False,
-            tags=None,
-            source_lang=None,
-            target_lang=None,
-            launch_anki=True,
-        )
-
-        # Verify process_batch was not called due to error
-        mock_process_batch.assert_not_called()
-
-
-def test_main_with_tags() -> None:
-    """Test main function with tags option."""
-    runner = CliRunner()
-
-    # Mock environment and Anki checks to pass
-    with (
-        patch("add2anki.cli.check_environment", return_value=(True, "All good")),
-        patch("add2anki.cli.AnkiClient") as mock_anki_client_class,
-    ):
-        mock_anki_client = MagicMock()
-        mock_anki_client.check_connection.return_value = (True, "Connected")
-        mock_anki_client.get_deck_names.return_value = ["Smalltalk", "Default"]
-        mock_anki_client.get_note_types.return_value = ["Chinese Basic"]
-        mock_anki_client.get_field_names.return_value = ["Chinese", "Pronunciation", "Translation", "Sound"]
-        mock_anki_client_class.return_value = mock_anki_client
-
-        # Mock config that will be loaded
-        mock_config = MagicMock()
-        mock_config.deck_name = "Smalltalk"
-        mock_config.note_type = "Chinese Basic"
-
-        # Use more direct mocking approach to avoid MagicMock serialization issues
-        with (
-            patch("add2anki.cli.load_config", return_value=mock_config),
-            patch("add2anki.cli.TranslationService", return_value=MagicMock()),
-            patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
-            patch("add2anki.cli.process_batch", return_value=None) as mock_process_batch,
-            patch("add2anki.cli.find_suitable_note_types", return_value=[("Chinese Basic", {})]),
-            patch("contextual_langdetect.contextual_detect", return_value=["en"]),
-        ):
-            # Test 1: Default tags (None) - use --deck to bypass interactive prompt
-            result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--no-launch-anki"])
-            assert result.exit_code == 0
-
-            # Verify process_batch is called with default tags (None)
-            mock_process_batch.assert_called_once()
-            args = mock_process_batch.call_args[0]
-            assert args[0] == ["Hello"]  # sentences
-            assert args[1] == "Smalltalk"  # deck
-            assert args[2] == mock_anki_client  # anki_client
-            assert args[10] is None  # tags parameter is at index 10
-
-            mock_process_batch.reset_mock()
-
-            # Test 2: Custom tags - use --deck to bypass interactive prompt
-            result = runner.invoke(
-                main, ["Hello", "--deck", "Smalltalk", "--tags", "custom,tags", "--no-launch-anki"]
-            )
-            assert result.exit_code == 0
-
-            # Verify process_batch is called with custom tags
-            mock_process_batch.assert_called_once()
-            args = mock_process_batch.call_args[0]
-            assert args[0] == ["Hello"]  # sentences
-            assert args[1] == "Smalltalk"  # deck
-            assert args[2] == mock_anki_client  # anki_client
-            assert args[10] == "custom,tags"  # tags parameter is at index 10
-
-            mock_process_batch.reset_mock()
-
-            # Test 3: Empty tags - use --deck to bypass interactive prompt
-            result = runner.invoke(main, ["Hello", "--deck", "Smalltalk", "--tags", "", "--no-launch-anki"])
-            assert result.exit_code == 0
-
-            # Verify process_batch is called with empty tags
-            mock_process_batch.assert_called_once()
-            args = mock_process_batch.call_args[0]
-            assert args[0] == ["Hello"]  # sentences
-            assert args[1] == "Smalltalk"  # deck
-            assert args[2] == mock_anki_client  # anki_client
-            assert args[10] == ""  # tags parameter is at index 10

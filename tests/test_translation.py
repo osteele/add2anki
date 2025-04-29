@@ -12,13 +12,13 @@ from add2anki.translation import TranslationResult, TranslationService
 def test_translation_result_model() -> None:
     """Test the TranslationResult model."""
     result = TranslationResult(
-        hanzi="u4f60u597d",
-        pinyin="nu01d0 hu01ceo",
+        hanzi="你好",
+        pinyin="nǐ hǎo",
         english="Hello",
         style="conversational",
     )
-    assert result.hanzi == "u4f60u597d"
-    assert result.pinyin == "nu01d0 hu01ceo"
+    assert result.hanzi == "你好"
+    assert result.pinyin == "nǐ hǎo"
     assert result.english == "Hello"
     assert result.style == "conversational"
 
@@ -49,8 +49,7 @@ def test_translate_success() -> None:
     mock_response.choices = [
         MagicMock(
             message=MagicMock(
-                content='{"hanzi": "u4f60u597d", "pinyin": "nu01d0 hu01ceo", '
-                '"english": "Hello", "style": "conversational"}'
+                content='{"hanzi": "你好", "pinyin": "nǐ hǎo", "english": "Hello", "style": "conversational"}'
             )
         )
     ]
@@ -62,8 +61,8 @@ def test_translate_success() -> None:
         service = TranslationService(api_key="test_key")
         result = service.translate("Hello")
 
-        assert result.hanzi == "u4f60u597d"
-        assert result.pinyin == "nu01d0 hu01ceo"
+        assert result.hanzi == "你好"
+        assert result.pinyin == "nǐ hǎo"
         assert result.english == "Hello"
         assert result.style == "conversational"
         mock_client.chat.completions.create.assert_called_once()

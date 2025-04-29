@@ -1,20 +1,19 @@
 """Command-line interface for add2anki."""
 
-import csv
 import importlib.metadata
 import logging
 import os
-import pathlib
 from collections.abc import Sequence
-from typing import Any, Literal, TypedDict, cast
+from dataclasses import dataclass
+from typing import Literal, TypedDict, cast
 
 import click
 from contextual_langdetect import contextual_detect
 from rich.console import Console
-from rich.prompt import IntPrompt
+from rich.prompt import IntPrompt, Prompt
 from rich.table import Table
 
-from add2anki.anki_client import AnkiClient
+from add2anki.anki_client import AnkiClient, AudioConfig, Deck, Model, Note
 from add2anki.audio import AudioGenerationService, create_audio_service
 
 # Import directly from config.py to avoid circular imports
@@ -26,33 +25,151 @@ from add2anki.config import (
     load_config,
     save_config,
 )
-from add2anki.exceptions import Add2ankiError, AudioGenerationError, LanguageDetectionError
-from add2anki.language_detection import Language, LanguageState
+from add2anki.exceptions import (
+    Add2ankiError,
+    AnkiConnectError,
+    AudioGenerationError,
+    FieldMappingError,
+    InvalidArgumentError,
+    LanguageDetectionError,
+    ModelError,
+    SentenceError,
+    SRTParsingError,
+)
+from add2anki.language_detection import LanguageState
 from add2anki.srt import filter_srt_entries, is_mandarin, parse_srt_file
 from add2anki.translation import StyleType, TranslationService
 
 console = Console()
 
 
+# Type definition for common parameters used across multiple functions
+
+
+@dataclass
+class Sentence:
+    """Represents a sentence to be added to Anki."""
+
+    text: str
+    translation: str
+    pronunciation: str | None = None
+    audio: str | None = None
+    source_lang: str = "en"
+    target_lang: str = "zh"
+    pronunciation_script: Literal["Pinyin", "Hiragana", None] = None
+
+
+# Mapping of language codes to language names
+LANGUAGE_CODE_TO_NAME = {
+    "en": "English",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "ru": "Russian",
+    "it": "Italian",
+    "ko": "Korean",
+    "pt": "Portuguese",
+}
+
+# Special field name mappings
+SPECIAL_FIELD_NAMES = {
+    "zh": ["Hanzi", "hanzi"],
+    "ja": ["Kanji", "kanji"],
+}
+
+
+@dataclass
+class Settings:
+    """Common parameters for add2anki operations.
+
+        This class bundles the parameters that are used by interactive_add, process_file,
+        and process_batch functions to reduce parameter duplication and improve
+    maintainability.
+    """
+
+    anki_client: AnkiClient
+    translation_service: TranslationService
+    audio_service: AudioGenerationService | None
+    style: StyleType
+    deck_name: str
+    deck: Deck | None
+    note_type_name: str | None
+    note_type: Model | None
+    dry_run: bool
+    verbose: bool
+    debug: bool
+    tags: str | None
+    source_lang: str | None
+    target_lang: str | None
+    launch_anki: bool
+
+
+def get_target_language(source_lang: str | None = None, target_lang: str | None = None) -> str:
+    """Determine target language based on source language.
+
+    Args:
+        source_lang: Optional source language code.
+        target_lang: Optional target language code. If provided, overrides the automatic selection.
+
+    Returns:
+        The target language code.
+    """
+    # If target language is explicitly provided, use it
+    if target_lang:
+        return target_lang
+
+    # Default target language is Chinese if no source language specified
+    if not source_lang:
+        return "zh"
+
+    # Default opposite language mappings
+    language_pairs = {
+        "en": "zh",  # English -> Chinese
+        "zh": "en",  # Chinese -> English
+        "ja": "en",  # Japanese -> English
+        "es": "en",  # Spanish -> English
+        "fr": "en",  # French -> English
+        "de": "en",  # German -> English
+    }
+
+    return language_pairs.get(source_lang, "zh")
+
+
+def get_field_name_synonyms(target_lang: str) -> dict[str, list[str]]:
+    synonyms = {
+        "hanzi": ["hanzi", "chinese", target_lang],
+        "pinyin": ["pinyin", "pronunciation"],
+        "english": ["english"],
+        "audio": ["sound", "audio"],
+    }
+    if target_lang == "zh":
+        synonyms["hanzi"].append("translation")
+    elif target_lang == "en":
+        synonyms["english"].append("translation")
+    return synonyms
+
+
 # Shared field mapping function for translation results
 def map_fields_to_anki(
     field_names: list[str],
-    sentence: str,
+    english: str,
     hanzi: str,
     pinyin: str,
-    detected: str | None,
+    source_lang: str,
     target_lang: str,
-    audio_path: str | None,
+    audio_path: str | None = None,
 ) -> tuple[dict[str, str], bool]:
     """Map translation results to Anki fields.
 
     Args:
         field_names: List of field names from the Anki note type
-        sentence: The original sentence
+        english: The original sentence
         hanzi: The translated text (typically Chinese)
         pinyin: The pronunciation (typically Pinyin)
-        detected: The detected language of the original sentence
-        target_lang: The target language code
+        source_lang: Source language code
+        target_lang: Target language code
         audio_path: Path to the generated audio file, if any
 
     Returns:
@@ -61,22 +178,13 @@ def map_fields_to_anki(
         - Boolean indicating whether an audio field was set
     """
     # Define semantic types and their corresponding synonyms
-    semantic_types = {
-        "hanzi": ["hanzi", "chinese", target_lang],
-        "pinyin": ["pinyin", "pronunciation"],
-        "sentence": ["english", "translation"],
-        "audio": ["sound", "audio"],
-    }
-
-    # Add detected language as a synonym for the sentence field if available
-    if detected:
-        semantic_types["sentence"].append(detected)
+    semantic_types = get_field_name_synonyms(target_lang)
 
     # Create a mapping from semantic type to content
     content_by_type = {
         "hanzi": hanzi,
         "pinyin": pinyin,
-        "sentence": sentence,
+        "english": english,
         "audio": f"[sound:{os.path.basename(audio_path)}]" if audio_path else "",
     }
 
@@ -104,78 +212,175 @@ def map_fields_to_anki(
 
 
 # Function to add a translation to Anki
-def add_translation_to_anki(
-    sentence: str,
-    hanzi: str,
-    pinyin: str,
-    deck_name: str,
-    note_type: str,
-    field_names: list[str],
+def add_sentence(
+    sentence: Sentence,
+    deck: Deck,
+    model: Model,
     anki_client: AnkiClient,
-    audio_service: AudioGenerationService | None,
-    target_lang: str,
-    tags: str | None = None,
+    tags: list[str] | None = None,
     dry_run: bool = False,
     verbose: bool = False,
-    detected_lang: str | None = None,
-) -> int | None:
-    """Add a translation to Anki.
+) -> Note | None:
+    """Add a sentence to Anki.
+
+    Maps fields intelligently based on the source and target languages.
 
     Args:
-        sentence: The original sentence
-        hanzi: The translated text
-        pinyin: The pronunciation
-        deck_name: Name of the Anki deck
-        note_type: Note type to use
-        field_names: List of field names from the Anki note type
+        sentence: The Sentence to add
+        deck: The Deck to add the note to
+        model: The Model to use for the note
         anki_client: AnkiClient instance
-        audio_service: Audio service instance
-        target_lang: Target language code
-        tags: Comma-separated list of tags to add to the note
-        dry_run: If True, don't add the card to Anki
-        verbose: If True, show more detailed output
-        detected_lang: The detected language of the sentence
+        tags: List of tags to add to the note
+        dry_run: Whether to simulate adding the note
+        verbose: Whether to display verbose output
 
     Returns:
-        The note ID if added successfully, None otherwise
+        The Note object if added successfully, None otherwise
+
+    Raises:
+        SentenceError: If the sentence is invalid
+        FieldMappingError: If the fields can't be mapped properly
+        ModelError: If the model is invalid
+        DeckError: If the deck is invalid
+        InvalidArgumentError: If arguments are invalid
     """
-    if verbose:
-        console.print(f"Original: {sentence}")
-        console.print(f"Translation: {hanzi}")
-        console.print(f"Pinyin: {pinyin}")
+    # Validate pronunciation and pronunciation_script
+    if (sentence.pronunciation is None) != (sentence.pronunciation_script is None):
+        raise SentenceError(
+            "Pronunciation and pronunciation_script must both be provided or both be None.", sentence_text=sentence.text
+        )
 
-    # Generate audio for the target language text
-    audio_path = None
-    if audio_service is not None and not dry_run:
-        try:
-            audio_path = audio_service.generate_audio_file(hanzi)
-            if verbose:
-                console.print(f"[blue]Generated audio file: {audio_path}[/blue]")
-        except AudioGenerationError as e:
-            console.print(f"[bold red]Error generating audio:[/bold red] {e}")
+    # Validate model
+    if not model.fields:
+        raise ModelError(f"Model '{model.name}' has no fields", model_name=model.name)
 
-    # Map fields based on detected languages
-    fields, audio_field_set = map_fields_to_anki(
-        field_names, sentence, hanzi, pinyin, detected_lang, target_lang, audio_path
-    )
+    # Get field names from the model
+    field_names = model.fields
+
+    # Prepare fields
+    fields: dict[str, str] = {}
+
+    # Maps language codes to potential field names
+    def get_field_name_candidates(lang_code: str) -> list[str]:
+        candidates: list[str] = []
+
+        # Start with the language name (e.g., "English")
+        if lang_code in LANGUAGE_CODE_TO_NAME:
+            lang_name = LANGUAGE_CODE_TO_NAME[lang_code]
+            candidates.append(lang_name)
+            candidates.append(lang_name.lower())
+
+        # Add special field names if available
+        if lang_code in SPECIAL_FIELD_NAMES:
+            special_fields = SPECIAL_FIELD_NAMES[lang_code]
+            candidates.extend(special_fields)
+
+        return candidates
+
+    # Get candidates for source and target languages
+    source_field_candidates = get_field_name_candidates(sentence.source_lang)
+    target_field_candidates = get_field_name_candidates(sentence.target_lang)
+
+    if not source_field_candidates:
+        raise InvalidArgumentError(
+            f"Unknown source language code: {sentence.source_lang}",
+            argument_name="source_lang",
+            argument_value=sentence.source_lang,
+        )
+
+    if not target_field_candidates:
+        raise InvalidArgumentError(
+            f"Unknown target language code: {sentence.target_lang}",
+            argument_name="target_lang",
+            argument_value=sentence.target_lang,
+        )
+
+    # Match field names
+    source_field = None
+    target_field = None
+    pronunciation_field = None
+
+    # Find source language field
+    for candidate in source_field_candidates:
+        for field in field_names:
+            if candidate in field.lower():
+                source_field = field
+                break
+        if source_field:
+            break
+
+    # Find target language field
+    for candidate in target_field_candidates:
+        for field in field_names:
+            if candidate in field.lower() and field != source_field:
+                target_field = field
+                break
+        if target_field:
+            break
+
+    # Find pronunciation field
+    if sentence.pronunciation_script:
+        script_name = sentence.pronunciation_script
+        for field in field_names:
+            if script_name.lower() in field.lower() or "pronunciation" in field.lower():
+                pronunciation_field = field
+                break
+
+    # Validate that essential fields were mapped
+    missing_semantic_fields: list[str] = []
+    if not source_field:
+        missing_semantic_fields.append(f"source text ({sentence.source_lang})")
+    if not target_field:
+        missing_semantic_fields.append(f"translation ({sentence.target_lang})")
+    if sentence.pronunciation and not pronunciation_field:
+        missing_semantic_fields.append(f"pronunciation ({sentence.pronunciation_script})")
+
+    if missing_semantic_fields:
+        raise FieldMappingError(
+            f"Could not map fields for: {', '.join(missing_semantic_fields)}",
+            model_name=model.name,
+            missing_fields=missing_semantic_fields,  # Pass semantic roles instead of field names
+        )
+
+    # Assert fields are not None after check (for type checker)
+    assert source_field is not None
+    assert target_field is not None
+
+    # Map fields based on detected matches
+    fields[source_field] = sentence.text  # source_field is guaranteed to exist here
+    fields[target_field] = sentence.translation  # target_field is guaranteed to exist here
+    if pronunciation_field and sentence.pronunciation:
+        fields[pronunciation_field] = sentence.pronunciation
+
+    # Find audio field
+    audio_field_set = False
+    for field in field_names:
+        if "sound" in field.lower() or "audio" in field.lower():
+            if sentence.audio:
+                fields[field] = f"[sound:{os.path.basename(sentence.audio)}]"
+                audio_field_set = True
+            break
+
+    # Positional fallback removed
+
+    # Check if we have at least one field mapped (redundant after specific checks, but safe)
+    if not fields:
+        raise FieldMappingError(
+            f"Could not map any required fields for model '{model.name}'",
+            model_name=model.name,
+            missing_fields=field_names,
+        )
 
     # Show preview in dry run mode
     if dry_run:
-        console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
-        console.print(f"[bold yellow]Note type:[/bold yellow] {note_type}")
+        console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck.name}'")
+        console.print(f"[bold yellow]Note type:[/bold yellow] {model.name}")
         console.print(f"[bold yellow]Fields:[/bold yellow] {fields}")
-        if audio_path:
-            console.print(f"[bold yellow]Audio:[/bold yellow] {os.path.basename(audio_path)}")
+        if sentence.audio:
+            console.print(f"[bold yellow]Audio:[/bold yellow] {os.path.basename(sentence.audio)}")
 
-        # Show tags that would be applied
-        note_tags = []
-        if tags is not None:  # If tags parameter was provided
-            if tags.strip():  # Non-empty string
-                note_tags = [tag.strip() for tag in tags.split(",")]
-            # Otherwise leave as empty list for empty string
-        else:  # If tags parameter was not provided (None)
-            note_tags = ["add2anki"]
-
+        # Show tags
+        note_tags = tags or ["add2anki"]
         if note_tags:
             console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
         else:
@@ -187,60 +392,45 @@ def add_translation_to_anki(
         # Prepare audio configuration
         audio_config = None
         # Only create audio config if we haven't already set an audio field in fields
-        if audio_path and not audio_field_set:
-            audio_config = create_audio_config(audio_path, field_names)
+        # and we have an audio file
+        if sentence.audio and not audio_field_set:
+            # Check if audio file exists
+            if not os.path.exists(sentence.audio):
+                console.print(f"[bold yellow]Warning:[/bold yellow] Audio file not found: {sentence.audio}")
+            else:
+                audio_config = create_audio_config(
+                    sentence.audio,
+                    field_names,
+                    [field for field in field_names if "sound" in field.lower() or "audio" in field.lower()],
+                )
 
-        # Prepare tags
-        note_tags = []
-        if tags is not None:  # If tags parameter was provided
-            if tags.strip():  # Non-empty string
-                note_tags = [tag.strip() for tag in tags.split(",")]
-            # Otherwise leave as empty list for empty string
-        else:  # If tags parameter was not provided (None)
-            note_tags = ["add2anki"]
+        # Prepare default tags if none provided
+        note_tags = tags or ["add2anki"]
 
-        note_id = anki_client.add_note(
-            deck_name=deck_name,
-            note_type=note_type,
+        # Add the note
+        # The AnkiClient will now raise more specific exceptions directly
+        note = anki_client.add_note(
+            deck_name=deck,
+            model_name=model,
             fields=fields,
-            audio=cast(dict[str, str | list[str]], audio_config) if audio_config else None,
+            audio=audio_config,
             tags=note_tags,
         )
-        console.print(f"[bold green]✓ Added note with ID:[/bold green] {note_id}")
-        return note_id
+        console.print(f"[bold green]✓ Added note with ID:[/bold green] {note.id}")
+        return note
     except Add2ankiError as e:
         console.print(f"[bold red]Error adding note:[/bold red] {e}")
         if verbose:
             console.print(f"[dim]Fields: {fields}[/dim]")
-        return None
+        raise
 
 
-class AudioConfig(TypedDict):
-    """Type definition for audio configuration dictionary."""
-
-    path: str
-    filename: str
-    fields: list[str]
+# Legacy code has been removed - use add_sentence instead
 
 
 class PositionalArgKind(TypedDict):
     mode: Literal["interactive", "paths", "sentences"]
     values: list[str]
-
-
-def is_chinese_learning_table(headers: Sequence[str]) -> bool:
-    """Determine if the CSV/TSV table is for Chinese language learning.
-
-    Args:
-        headers: Sequence of column headers from the CSV/TSV file
-
-    Returns:
-        True if the table appears to be for Chinese learning
-    """
-    chinese_indicators = ["chinese", "mandarin", "hanzi"]
-    headers_lower = [h.lower() for h in headers]
-
-    return any(indicator in header for header in headers_lower for indicator in chinese_indicators)
 
 
 def map_csv_headers_to_anki_fields(headers: Sequence[str], field_list: Sequence[str]) -> dict[str, str]:
@@ -295,57 +485,46 @@ def map_csv_headers_to_anki_fields(headers: Sequence[str], field_list: Sequence[
     return field_mapping
 
 
-def verify_audio_files(file_path: str, rows: list[dict[str, str]], audio_columns: list[str]) -> list[str]:
-    """Verify that audio files referenced in the CSV/TSV exist.
+def create_sentence(
+    text: str,
+    translation: str,
+    pronunciation: str | None = None,
+    audio_path: str | None = None,
+    source_lang: str = "en",
+    target_lang: str = "zh",
+    pronunciation_script: Literal["Pinyin", "Hiragana", None] = None,
+) -> Sentence:
+    """Create a Sentence object from components.
+
+    This helper function simplifies creating Sentence objects.
 
     Args:
-        file_path: Path to the CSV/TSV file
-        rows: List of dictionaries representing rows from the CSV/TSV
-        audio_columns: List of column names that contain audio file paths
+        text: Original text
+        translation: Translated text
+        pronunciation: Pronunciation (e.g., pinyin)
+        audio_path: Path to audio file
+        source_lang: Source language code
+        target_lang: Target language code
+        pronunciation_script: Script used for pronunciation
 
     Returns:
-        List of missing audio files
+        A Sentence object
     """
-    missing_files: list[str] = []
-    base_dir = pathlib.Path(file_path).parent
-    media_dir = base_dir / "media"
+    # Default pronunciation_script to Pinyin for Chinese target language if pronunciation is provided
+    if pronunciation and pronunciation_script is None and target_lang == "zh":
+        pronunciation_script = "Pinyin"
+    elif pronunciation and pronunciation_script is None and target_lang == "ja":
+        pronunciation_script = "Hiragana"
 
-    for row_num, row in enumerate(rows, 1):
-        for column in audio_columns:
-            if row.get(column):
-                audio_value = row[column]
-
-                # Handle Anki-style sound field value
-                if audio_value.startswith("[sound:") and audio_value.endswith("]"):
-                    filename = audio_value[7:-1]  # Remove [sound: and ]
-                    # Try base directory first, then media subdirectory
-                    audio_path = base_dir / filename
-                    if not audio_path.exists():
-                        audio_path = media_dir / filename
-                        if not audio_path.exists():
-                            missing_files.append(
-                                f"Row {row_num}, '{column}': {filename} (not found in {base_dir} or {media_dir})"
-                            )
-                else:
-                    # Regular file path
-                    audio_path = base_dir / audio_value
-                    if not audio_path.exists():
-                        missing_files.append(f"Row {row_num}, '{column}': {audio_value}")
-
-    return missing_files
-
-
-def find_audio_columns(headers: Sequence[str]) -> list[str]:
-    """Find columns that might contain audio file paths.
-
-    Args:
-        headers: Sequence of column headers from the CSV/TSV file
-
-    Returns:
-        List of column names that likely contain audio file paths
-    """
-    audio_indicators = ["audio", "sound", "mp3", "wav", "ogg"]
-    return [header for header in headers if any(indicator in header.lower() for indicator in audio_indicators)]
+    return Sentence(
+        text=text,
+        translation=translation,
+        pronunciation=pronunciation,
+        audio=audio_path,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        pronunciation_script=pronunciation_script,
+    )
 
 
 def check_environment(audio_provider: str) -> tuple[bool, str]:
@@ -371,12 +550,12 @@ def check_environment(audio_provider: str) -> tuple[bool, str]:
     return True, "All required environment variables are set"
 
 
-def get_required_field(anki_client: AnkiClient, note_type: str) -> str | None:
+def get_required_field(anki_client: AnkiClient, note_type: Model) -> str | None:
     """Get the required field for a note type.
 
     Args:
         anki_client: AnkiClient instance
-        note_type: The name of the note type
+        note_type: The note type Model instance
 
     Returns:
         The name of the required field, or None if not available
@@ -391,113 +570,71 @@ def get_required_field(anki_client: AnkiClient, note_type: str) -> str | None:
     return required_field
 
 
-def filter_compatible_note_types(anki_client: AnkiClient, headers: Sequence[str]) -> list[str]:
-    """Filter note types to only include those that have compatible required fields.
-
-    Args:
-        anki_client: AnkiClient instance
-        headers: CSV/TSV headers
-
-    Returns:
-        List of compatible note type names
-    """
-    all_note_types = anki_client.get_note_types()
-    headers_lower = [h.lower() for h in headers]
-
-    compatible_note_types: list[str] = []
-
-    for nt in all_note_types:
-        # Check if there's some overlap between headers and fields
-        field_names = anki_client.get_field_names(nt)
-        field_names_lower = [f.lower() for f in field_names]
-
-        if any(h in field_names_lower for h in headers_lower):
-            # Get the required field
-            required_field = get_required_field(anki_client, nt)
-
-            # If required field exists, check if it can be mapped from CSV headers
-            if required_field:
-                # Create temporary field mapping
-                field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
-
-                # Only include this note type if the required field can be mapped
-                if required_field in field_mapping:
-                    compatible_note_types.append(nt)
-            else:
-                # If we can't determine the required field, include it anyway
-                compatible_note_types.append(nt)
-
-    return compatible_note_types
-
-
 def check_note_type_compatibility(
-    anki_client: AnkiClient, note_type: str, headers: Sequence[str]
+    anki_client: AnkiClient, note_type: Model, headers: Sequence[str]
 ) -> tuple[bool, str | None]:
     """Check if a note type is compatible with the given headers.
 
     Args:
         anki_client: AnkiClient instance
-        note_type: The note type to check
+        note_type: The note type Model instance
         headers: CSV/TSV headers
 
     Returns:
         A tuple of (is_compatible, error_message)
     """
-    try:
-        field_names = anki_client.get_field_names(note_type)
-        required_field = get_required_field(anki_client, note_type)
+    field_names = anki_client.get_field_names(note_type)
+    required_field = get_required_field(anki_client, note_type)
 
-        if required_field is None:
-            # If we can't determine the required field, assume it's compatible
-            return True, None
-
-        # Create field mapping
-        field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
-
-        # Check if the required field is mapped
-        if required_field not in field_mapping:
-            # Try to find similar column names to suggest
-            header_lower = [h.lower() for h in headers]
-            required_field_lower = required_field.lower()
-
-            # Check for common abbreviations or alternative names
-            alternatives = {
-                "english": ["en", "eng"],
-                "chinese": ["zh", "cn", "mandarin"],
-                "japanese": ["jp", "ja"],
-                "spanish": ["es", "sp"],
-                "french": ["fr"],
-                "german": ["de", "gr"],
-                # Add more mappings as needed
-            }
-
-            # Check if the required field has known alternatives
-            suggestions: list[str] = []
-            for full_name, abbrevs in alternatives.items():
-                if required_field_lower == full_name and any(abbr in header_lower for abbr in abbrevs):
-                    # Found an abbreviation in headers that matches the required field
-                    for abbr in abbrevs:
-                        if abbr in header_lower:
-                            idx = header_lower.index(abbr)
-                            suggestions.append(headers[idx])
-                elif required_field_lower in abbrevs and full_name.lower() in header_lower:
-                    # Found a full name in headers that matches the required field abbreviation
-                    idx = header_lower.index(full_name.lower())
-                    suggestions.append(headers[idx])
-
-            suggestion_text = ""
-            if suggestions:
-                suggestion_msg = ", ".join(suggestions)
-                suggestion_text = (
-                    f" Found similar columns: {suggestion_msg}. "
-                    f"Consider renaming these in your CSV or using a different note type."
-                )
-
-            return False, f"Required field '{required_field}' is not mapped to any CSV/TSV column.{suggestion_text}"
-
+    if required_field is None:
+        # If we can't determine the required field, assume it's compatible
         return True, None
-    except Exception as e:
-        return False, f"Error checking note type compatibility: {e!s}"
+
+    # Create field mapping
+    field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
+
+    # Check if the required field is mapped
+    if required_field not in field_mapping:
+        # Try to find similar column names to suggest
+        header_lower = [h.lower() for h in headers]
+        required_field_lower = required_field.lower()
+
+        # Check for common abbreviations or alternative names
+        alternatives = {
+            "english": ["en", "eng"],
+            "chinese": ["zh", "cn", "mandarin"],
+            "japanese": ["jp", "ja"],
+            "spanish": ["es", "sp"],
+            "french": ["fr"],
+            "german": ["de", "gr"],
+            # Add more mappings as needed
+        }
+
+        # Check if the required field has known alternatives
+        suggestions: list[str] = []
+        for full_name, abbrevs in alternatives.items():
+            if required_field_lower == full_name and any(abbr in header_lower for abbr in abbrevs):
+                # Found an abbreviation in headers that matches the required field
+                for abbr in abbrevs:
+                    if abbr in header_lower:
+                        idx = header_lower.index(abbr)
+                        suggestions.append(headers[idx])
+            elif required_field_lower in abbrevs and full_name.lower() in header_lower:
+                # Found a full name in headers that matches the required field abbreviation
+                idx = header_lower.index(full_name.lower())
+                suggestions.append(headers[idx])
+
+        suggestion_text = ""
+        if suggestions:
+            suggestion_msg = ", ".join(suggestions)
+            suggestion_text = (
+                f" Found similar columns: {suggestion_msg}. "
+                f"Consider renaming these in your CSV or using a different note type."
+            )
+
+        return False, f"Required field '{required_field}' is not mapped to any CSV/TSV column.{suggestion_text}"
+
+    return True, None
 
 
 def create_audio_config(
@@ -528,13 +665,13 @@ def create_audio_config(
 
 
 def display_decks(
-    decks: list[str],
+    decks: list[Deck] | list[str],
     default_deck: str | None = None,
 ) -> None:
     """Display available decks in a consistent tabular format.
 
     Args:
-        decks: List of deck names
+        decks: List of Deck objects or deck names
         default_deck: The name of the default/previously selected deck to highlight
     """
     table = Table(show_header=True, header_style="bold magenta", title="Available Decks")
@@ -542,15 +679,18 @@ def display_decks(
     table.add_column("Deck Name", style="bold blue")
     table.add_column("Default", style="dim", width=10)
 
-    for i, deck in enumerate(decks, 1):
+    for i, deck_item in enumerate(decks, 1):
+        # Get deck name from either Deck object or string
+        deck_name = deck_item.name if isinstance(deck_item, Deck) else deck_item
+
         # Highlight the default/previously used deck
         is_default = ""
         row_num = str(i)
-        if default_deck and deck == default_deck:
+        if default_deck and deck_name == default_deck:
             is_default = "[bold green]✓ Default[/bold green]"
             row_num = f"[bold green]{i}[/bold green]"
 
-        table.add_row(row_num, deck, is_default)
+        table.add_row(row_num, deck_name, is_default)
 
     console.print(table)
 
@@ -568,7 +708,7 @@ def select_deck(anki_client: AnkiClient) -> str:
         The selected deck name
     """
     # Get available decks
-    decks = anki_client.get_deck_names()
+    decks = anki_client.get_decks()
     if not decks:
         raise Add2ankiError("No decks found in Anki")
 
@@ -577,7 +717,7 @@ def select_deck(anki_client: AnkiClient) -> str:
 
     # If there's only one deck, use it
     if len(decks) == 1:
-        selected_deck = decks[0]
+        selected_deck = decks[0].name
         console.print(f"[bold green]Using deck:[/bold green] {selected_deck}")
 
         # Save selection as default
@@ -590,8 +730,9 @@ def select_deck(anki_client: AnkiClient) -> str:
 
     # Find index of default deck for selection
     default_index = None
-    if config.deck_name and config.deck_name in decks:
-        default_index = decks.index(config.deck_name) + 1
+    deck_names = [deck.name for deck in decks]
+    if config.deck_name and config.deck_name in deck_names:
+        default_index = deck_names.index(config.deck_name) + 1
 
     # Prompt for selection
     choices = [str(i) for i in range(1, len(decks) + 1)]
@@ -608,7 +749,7 @@ def select_deck(anki_client: AnkiClient) -> str:
         )
 
     # Get the selected deck
-    selected_deck = decks[int(selection) - 1]
+    selected_deck = decks[int(selection) - 1].name
 
     # Save selection as default
     config.deck_name = selected_deck
@@ -618,7 +759,7 @@ def select_deck(anki_client: AnkiClient) -> str:
 
 
 def display_note_types(
-    note_types: list[tuple[str, FieldMapping]],
+    note_types: list[tuple[Model, FieldMapping]],
     anki_client: AnkiClient,
     is_chinese: bool = False,
     default_note_type: str | None = None,
@@ -626,7 +767,7 @@ def display_note_types(
     """Display available note types in a consistent tabular format.
 
     Args:
-        note_types: List of tuples containing (note_type_name, field_mapping)
+        note_types: List of tuples containing (note_type_name/Model, field_mapping)
         anki_client: AnkiClient instance
         is_chinese: Whether this is for Chinese learning (affects field highlighting)
         default_note_type: The name of the default/previously selected note type to highlight
@@ -645,16 +786,18 @@ def display_note_types(
     table.add_column("Default", style="dim", width=10)
 
     for i, note_type_entry in enumerate(note_types, 1):
-        # Extract information from entry
-        nt = note_type_entry[0]
+        # Extract model and mapping from entry
+        model = note_type_entry[0]
+        # Get name from Model
+        nt_name = model.name
         mapping = note_type_entry[1] or {}  # Use empty dict if None
 
         # Get card templates
-        card_templates = anki_client.get_card_templates(nt)
+        card_templates = anki_client.get_card_templates(model)
         cards_str = ", ".join(card_templates)
 
         # Get all fields
-        field_names = anki_client.get_field_names(nt)
+        field_names = anki_client.get_field_names(model)
 
         # Format fields based on type
         formatted_fields: list[str] = []
@@ -687,14 +830,14 @@ def display_note_types(
 
         # Check if this is the default note type
         is_default = ""
-        if default_note_type and nt == default_note_type:
+        if default_note_type and nt_name == default_note_type:
             is_default = "[bold green]✓ Default[/bold green]"
             # Also highlight the row number for better visibility
             row_num = f"[bold green]{i}[/bold green]"
         else:
             row_num = str(i)
 
-        table.add_row(row_num, nt, fields_str, audio_field, cards_str, is_default)
+        table.add_row(row_num, nt_name, fields_str, audio_field, cards_str, is_default)
 
     console.print(table)
 
@@ -704,8 +847,8 @@ def display_note_types(
 
 
 def select_note_type(
-    anki_client: AnkiClient, note_type: str | None = None, is_chinese: bool = True, save_to_config: bool = True
-) -> str:
+    anki_client: AnkiClient, note_type_name: str | None = None, is_chinese: bool = False, save_to_config: bool = True
+) -> Model:
     """Prompt user to select an Anki note type.
 
     Displays available note types and prompts the user to select one.
@@ -713,12 +856,12 @@ def select_note_type(
 
     Args:
         anki_client: AnkiClient instance
-        note_type: Pre-specified note type to use (bypasses selection if provided)
+        note_type_name: Pre-specified note type name to use (bypasses selection if provided)
         is_chinese: Whether this is for Chinese learning (affects field highlighting)
         save_to_config: Whether to save the selection as default
 
     Returns:
-        The selected note type name
+        The selected note type Model
 
     Raises:
         Add2ankiError: If no suitable note types are found
@@ -726,22 +869,31 @@ def select_note_type(
     # Load configuration for default
     config = load_config()
 
-    # If note_type is provided, use it directly without prompting
-    if note_type:
-        if note_type == "default" and config.note_type:
-            # Handle special 'default' value
-            selected_note_type = config.note_type
-            console.print(f"[bold green]Using previously saved note type:[/bold green] {selected_note_type}")
-        else:
-            selected_note_type = note_type
-            console.print(f"[bold green]Using specified note type:[/bold green] {selected_note_type}")
+    # If note_type_name is provided, try to use it directly without prompting
+    if note_type_name:
+        try:
+            selected_model = anki_client.get_model_by_name(note_type_name)
+            console.print(f"[bold green]Using specified note type:[/bold green] {selected_model.name}")
 
-        # Save selection as default if requested
-        if save_to_config:
-            config.note_type = selected_note_type
-            save_config(config)
+            # Save selection as default if requested
+            if save_to_config:
+                config.note_type = selected_model.name
+                save_config(config)
 
-        return selected_note_type
+            return selected_model
+        except AnkiConnectError:
+            # If the specified note type doesn't exist, continue with selection
+            console.print(f"[bold yellow]Specified note type '{note_type_name}' not found.[/bold yellow]")
+
+    # If we have a saved note type in config, try to use it
+    if config.note_type:
+        try:
+            model = anki_client.get_model_by_name(config.note_type)
+            console.print(f"[bold green]Using previously saved note type:[/bold green] {model.name}")
+            return model
+        except AnkiConnectError:
+            # If the saved note type doesn't exist anymore, continue with selection
+            console.print(f"[bold yellow]Previously saved note type '{config.note_type}' not found.[/bold yellow]")
 
     # Find suitable note types based on field structure
     suitable_note_types = find_suitable_note_types(anki_client)
@@ -752,15 +904,15 @@ def select_note_type(
     # If there's only one suitable note type, use it
     if len(suitable_note_types) == 1:
         note_type_tuple = suitable_note_types[0]
-        selected_note_type = note_type_tuple[0]  # Extract note type name from tuple
-        console.print(f"[bold green]Using note type:[/bold green] {selected_note_type}")
+        selected_model = note_type_tuple[0]
+        console.print(f"[bold green]Using note type:[/bold green] {selected_model.name}")
 
         # Save selection as default if requested
         if save_to_config:
-            config.note_type = selected_note_type
+            config.note_type = selected_model.name
             save_config(config)
 
-        return selected_note_type
+        return selected_model
 
     # Display available note types with default highlighted
     display_note_types(suitable_note_types, anki_client, is_chinese, config.note_type)
@@ -769,8 +921,8 @@ def select_note_type(
     default_index = None
     if config.note_type:
         for i, note_type_entry in enumerate(suitable_note_types, 1):
-            nt_name = note_type_entry[0]
-            if nt_name == config.note_type:
+            model = note_type_entry[0]
+            if model.name == config.note_type:
                 default_index = i
                 break
 
@@ -790,617 +942,241 @@ def select_note_type(
 
     # Get the selected note type
     note_type_tuple = suitable_note_types[int(selection) - 1]
-    # Extract note type name
-    selected_note_type = note_type_tuple[0]
+    selected_model = note_type_tuple[0]
 
     # Save selection as default if requested
     if save_to_config:
-        config.note_type = selected_note_type
+        config.note_type = selected_model.name
         save_config(config)
 
-    return selected_note_type
+    return selected_model
 
 
-def process_tabular_file(
-    file_path: str,
-    deck_name: str,
-    anki_client: AnkiClient,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None = None,
-    dry_run: bool = False,
-    verbose: bool = False,
-    debug: bool = False,
-    tags: str | None = None,
-) -> None:
-    """Process a CSV or TSV file and add the rows to Anki.
+def detect_language(text: str, hint: str | None = None) -> str:
+    """Detect the language of a text.
 
     Args:
-        file_path: Path to the CSV/TSV file
-        deck_name: The name of the Anki deck to add the cards to
-        anki_client: The AnkiClient instance
-        audio_service: The audio service instance
-        style: The style of the translation
-        note_type: Optional note type to use
-        dry_run: If True, don't actually add to Anki
-        verbose: If True, show more detailed output
-        debug: If True, log debug information
-        tags: Optional comma-separated list of tags to add to the note
+        text: The text to detect the language of
+        hint: Optional language hint to improve detection
+
+    Returns:
+        The detected language code
+
+    Raises:
+        LanguageDetectionError: If the language could not be detected
     """
-    # Determine file type and delimiter from extension
-    file_ext = pathlib.Path(file_path).suffix.lower()
-    if file_ext == ".csv":
-        delimiter = ","
-        file_type = "CSV"
-    elif file_ext == ".tsv":
-        delimiter = "\t"
-        file_type = "TSV"
-    else:
-        raise Add2ankiError(f"Unsupported file extension: {file_ext}. Expected .csv or .tsv")
-
-    # Read the file
     try:
-        with open(file_path, encoding="utf-8") as f:
-            reader = csv.DictReader(f, delimiter=delimiter)
-            if not reader.fieldnames:
-                raise Add2ankiError(f"No headers found in {file_type} file")
-
-            headers = reader.fieldnames
-            rows = list(reader)
-
-            if not rows:
-                raise Add2ankiError(f"No data rows found in {file_type} file")
+        languages = contextual_detect([text])
+        if languages and languages[0]:
+            return languages[0]
+        raise LanguageDetectionError("Could not detect language")
     except Exception as e:
-        raise Add2ankiError(f"Error reading {file_type} file: {e}") from e
-
-    console.print(f"[bold green]Read {len(rows)} rows from {file_type} file[/bold green]")
-
-    # Check if the table is for Chinese language learning
-    is_chinese = is_chinese_learning_table(headers)
-
-    # Verify audio files if applicable
-    audio_columns = find_audio_columns(headers)
-    if audio_columns:
-        console.print(f"[bold blue]Found potential audio columns:[/bold blue] {', '.join(audio_columns)}")
-        missing_files = verify_audio_files(file_path, rows, audio_columns)
-        if missing_files:
-            for missing in missing_files:
-                console.print(f"[bold red]Missing audio file:[/bold red] {missing}")
-            raise Add2ankiError(f"Found {len(missing_files)} missing audio files. Please fix before continuing.")
-
-    # Load or create configuration
-    config = load_config()
-
-    # We handle note type differently based on whether it's Chinese learning
-    if is_chinese:
-        console.print("[bold blue]Detected Chinese language learning table[/bold blue]")
-
-        # Use our helper function for note type selection
-        try:
-            selected_note_type = select_note_type(anki_client, note_type, is_chinese=True, save_to_config=(not dry_run))
-        except Add2ankiError as e:
-            console.print(f"[bold red]Error: {e}[/bold red]")
-            return
-    else:
-        console.print("[bold blue]Non-Chinese language learning table detected[/bold blue]")
-
-        # Filter note types that are compatible with our CSV headers
-        compatible_note_types = filter_compatible_note_types(anki_client, headers)
-
-        if not compatible_note_types:
-            console.print("[bold red]Error:[/bold red] No compatible note types found in Anki.")
-            console.print("No note type has compatible fields that match your CSV headers.")
-            console.print(f"Your CSV has these columns: {', '.join(headers)}")
-            return
-
-        # Use our helper function for note type selection
-        try:
-            # If there's only one compatible note type, preselect it by setting note_type
-            # This ensures select_note_type shows the appropriate message
-            preselected_note_type = note_type or (compatible_note_types[0] if len(compatible_note_types) == 1 else None)
-
-            # We'll override the default note types with our filtered list of compatible ones
-            selected_note_type = select_note_type(
-                anki_client, preselected_note_type, is_chinese=False, save_to_config=(not dry_run)
-            )
-
-            # Verify the selected note type is compatible with our headers
-            if selected_note_type not in compatible_note_types:
-                is_compatible, error_message = check_note_type_compatibility(anki_client, selected_note_type, headers)
-                if not is_compatible:
-                    console.print(f"[bold red]Warning:[/bold red] {error_message}")
-                    console.print("This note type may not work well with your CSV columns.")
-        except Add2ankiError as e:
-            console.print(f"[bold red]Error: {e}[/bold red]")
-            return
-
-    # At this point we have a selected note type
-    field_names = anki_client.get_field_names(selected_note_type)
-
-    # Check if this note type is compatible with our CSV headers
-    is_compatible, error_message = check_note_type_compatibility(anki_client, selected_note_type, headers)
-    if not is_compatible:
-        console.print(f"[bold red]Error:[/bold red] {error_message}")
-        console.print(f"Your CSV has these columns: {', '.join(headers)}")
-        console.print(f"Note type '{selected_note_type}' requires a field that cannot be mapped from your data.")
-        console.print("Options:")
-        console.print("  1. Add the missing column to your CSV")
-        console.print("  2. Choose a different note type")
-        console.print("  3. Rename one of your CSV columns to match the required field name")
-        return
-
-    # Map CSV/TSV headers to Anki fields
-    field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
-
-    if not field_mapping:
-        console.print("[bold red]Error:[/bold red] Could not map any CSV/TSV headers to Anki fields.")
-        return
-
-    # Show the field mapping
-    console.print("[bold blue]Field mapping:[/bold blue]")
-    field_table = Table(show_header=True, header_style="bold magenta")
-    field_table.add_column("Anki Field")
-    field_table.add_column("CSV/TSV Column")
-
-    for anki_field, csv_column in field_mapping.items():
-        field_table.add_row(anki_field, csv_column)
-
-    console.print(field_table)
-
-    # Check for any unmapped Anki fields
-    unmapped_fields = [f for f in field_names if f not in field_mapping]
-    if unmapped_fields:
-        console.print(f"[bold yellow]Warning:[/bold yellow] Unmapped Anki fields: {', '.join(unmapped_fields)}")
-
-    # Prepare tags
-    note_tags = []
-    if tags is not None:
-        if tags:  # If tags is not empty string
-            note_tags = [tag.strip() for tag in tags.split(",")]
-    else:
-        note_tags = ["add2anki"]
-
-    # Display tags information
-    if note_tags:
-        console.print(f"[bold blue]Adding tags:[/bold blue] {', '.join(note_tags)}")
-    else:
-        console.print("[bold blue]No tags will be added[/bold blue]")
-
-    # Process each row in the CSV/TSV
-    success_count = 0
-    error_count = 0
-
-    for row_num, row in enumerate(rows, 1):
-        try:
-            console.print(f"\n[bold blue]Processing row {row_num} of {len(rows)}[/bold blue]")
-
-            # Prepare fields for the note from mapped columns
-            fields: dict[str, str] = {}
-            for anki_field, csv_column in field_mapping.items():
-                if csv_column in row:
-                    fields[anki_field] = row[csv_column]
-
-            # For Chinese learning, determine if we need to translate or generate audio
-            if is_chinese:
-                # Get information about which fields are for which purpose
-                hanzi_field = None
-                pinyin_field = None
-                english_field = None
-                sound_field = None
-
-                for field in field_names:
-                    if not hanzi_field and find_matching_field(field, "hanzi"):
-                        hanzi_field = field
-                    elif not pinyin_field and find_matching_field(field, "pinyin"):
-                        pinyin_field = field
-                    elif not english_field and find_matching_field(field, "english"):
-                        english_field = field
-                    elif not sound_field and "sound" in field.lower():
-                        sound_field = field
-
-                # Check if we need to translate
-                needs_translation = True
-                needs_audio = True
-
-                # Skip translation if:
-                # 1. There's no English field in the note type
-                # 2. English field is already provided in the CSV row
-                if not english_field or (fields.get(english_field)):
-                    needs_translation = False
-
-                # Skip audio generation if:
-                # 1. There's no Sound field in the note type
-                # 2. Sound field is provided in the CSV row as a file path
-                # 3. There's a column with audio/sound in the name and this row has a value for it
-                if (
-                    not sound_field
-                    or (fields.get(sound_field))
-                    or (audio_columns and any(col in row and row[col] for col in audio_columns))
-                ):
-                    needs_audio = False
-
-                # If we have the Hanzi but need to generate pinyin, english, or audio
-                if hanzi_field and fields.get(hanzi_field):
-                    hanzi_text = fields[hanzi_field]
-
-                    # Translate if needed
-                    if needs_translation:
-                        # Need to implement reverse translation with TranslationService
-                        console.print(f"[bold blue]Getting pronunciation and translation for:[/bold blue] {hanzi_text}")
-
-                        # TODO: Add proper reverse translation method
-                        # For now, let's just set the fields we know
-                        if english_field and english_field not in fields:
-                            fields[english_field] = "TRANSLATION NEEDED"  # Placeholder
-
-                    # Generate audio if needed
-                    if needs_audio and sound_field:
-                        console.print(f"[bold blue]Generating audio for:[/bold blue] {hanzi_text}")
-                        audio_path = (
-                            audio_service.generate_audio_file(hanzi_text) if audio_service is not None else None
-                        )
-
-                        # Prepare audio field
-                        sound_field_list = [sound_field] if sound_field in field_names else ["Sound"]
-                        audio_config = create_audio_config(str(audio_path), field_names, sound_field_list)
-                    else:
-                        audio_config = None
-                else:
-                    # If we don't have Hanzi, we can't generate audio or pinyin
-                    audio_config = None
-                    if not hanzi_field or not fields.get(hanzi_field):
-                        console.print("[bold red]Warning:[/bold red] No Chinese text found for this row")
-            else:
-                # For non-Chinese cards, just use the mapped fields directly
-                # Check for audio fields to import
-                audio_config = None
-                for col in audio_columns:
-                    if row.get(col):
-                        audio_value = row[col]
-
-                        # Handle Anki-style sound field value
-                        if audio_value.startswith("[sound:") and audio_value.endswith("]"):
-                            filename = audio_value[7:-1]  # Remove [sound: and ]
-                            # Try base directory first, then media subdirectory
-                            base_dir = pathlib.Path(file_path).parent
-                            audio_path = base_dir / filename
-                            if not audio_path.exists():
-                                audio_path = base_dir / "media" / filename
-                        else:
-                            # Regular file path
-                            audio_path = pathlib.Path(file_path).parent / audio_value
-
-                        if audio_path.exists():
-                            # Find an Anki field that might be for audio
-                            sound_field = next(
-                                (f for f in field_names if "sound" in f.lower() or "audio" in f.lower()), None
-                            )
-                            if sound_field:
-                                # If it's an Anki-style sound field, preserve the [sound:...] format
-                                if audio_value.startswith("[sound:") and audio_value.endswith("]"):
-                                    fields[sound_field] = audio_value
-                                    audio_config = None  # Don't need audio config since we're using the field directly
-                                else:
-                                    audio_config = create_audio_config(
-                                        str(audio_path),
-                                        field_names,
-                                        [sound_field] if sound_field in field_names else ["Sound"],
-                                    )
-                                break
-
-            # Show preview in dry run mode
-            if dry_run:
-                console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
-                console.print(f"[bold yellow]Note type:[/bold yellow] {selected_note_type}")
-                console.print(f"[bold yellow]Fields:[/bold yellow] {fields}")
-                if audio_config:
-                    console.print(f"[bold yellow]Audio:[/bold yellow] {audio_config['filename']}")
-                if note_tags:
-                    console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
-                else:
-                    console.print("[bold yellow]Tags:[/bold yellow] none")
-                continue
-
-            # Add the note to Anki
-            try:
-                # Prepare audio configuration
-                audio_config = None
-                # Use sound_field or audio_column information that has been gathered earlier in the function
-                # Don't try to directly access audio_path without knowing its availability
-
-                note_id = anki_client.add_note(
-                    deck_name=deck_name,
-                    note_type=selected_note_type,
-                    fields=fields,
-                    audio=cast(dict[str, str | list[str]], audio_config) if audio_config else None,
-                    tags=tags.split(",") if tags else ["add2anki"],
-                )
-                console.print(f"[bold green]✓ Added note with ID:[/bold green] {note_id}")
-                success_count += 1
-            except Exception as e:
-                console.print(f"[bold red]Error adding note:[/bold red] {e}")
-                error_count += 1
-
-        except Add2ankiError as e:
-            console.print(f"[bold red]Error processing row {row_num}:[/bold red] {e}")
-            error_count += 1
-
-    # Update the last used deck in config
-    if is_chinese:
-        config.deck_name = deck_name
-        if not dry_run:
-            save_config(config)
-
-    # Show summary
-    if dry_run:
-        console.print(f"\n[bold yellow]DRY RUN SUMMARY: Would have processed {len(rows)} rows[/bold yellow]")
-    else:
-        console.print(f"\n[bold green]Successfully added {success_count} notes[/bold green]")
-        if error_count > 0:
-            console.print(f"[bold red]Failed to add {error_count} notes[/bold red]")
+        raise LanguageDetectionError(f"Error detecting language: {e}") from e
 
 
 def process_sentence(
-    sentence: str,
-    deck_name: str,
-    anki_client: AnkiClient,
-    translation_service: TranslationService,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None = None,
-    dry_run: bool = False,
-    verbose: bool = False,
-    debug: bool = False,
-    tags: str | None = None,
-    source_lang: str | None = None,
-    target_lang: str | None = None,
-    state: Any | None = None,
-    launch_anki: bool = True,
+    sentence_text: str,
+    params: Settings,
+    state: LanguageState | None = None,
 ) -> None:
     """Process a single sentence and add it to Anki.
 
     Args:
-        sentence: The sentence to process.
-        deck_name: Name of the Anki deck to add the card to.
-        anki_client: AnkiClient instance.
-        translation_service: TranslationService instance.
-        audio_service: Audio service instance.
-        style: Style of the translation.
-        note_type: Note type to use. If None, will try to find a suitable one.
-        dry_run: If True, don't add the card to Anki.
-        verbose: If True, show more detailed output.
-        debug: If True, enable debug logging.
-        tags: Comma-separated list of tags to add to the note.
-        source_lang: Optional source language code. If None, will detect automatically.
-        target_lang: Optional target language code. If None, will be determined automatically.
+        sentence_text: The sentence to process.
+        params: Settings instance containing common parameters.
         state: Optional language state for REPL mode context.
-        launch_anki: If True, attempt to launch Anki if not running. Default: True.
     """
-    if debug:
-        logging.basicConfig(level=logging.DEBUG)
+    # Unpack parameters for clarity
+    anki_client = params.anki_client
+    translation_service = params.translation_service
+    audio_service = params.audio_service
+    style = params.style
+    note_type_name = params.note_type_name
+    dry_run = params.dry_run
+    verbose = params.verbose
+    debug = params.debug
+    tags = params.tags
+    source_lang = params.source_lang
+    target_lang = params.target_lang
+    launch_anki = params.launch_anki
 
-    # Launch Anki if needed
-    if launch_anki:
-        anki_client.launch_anki()
+    # Get the deck
+    deck_name = params.deck_name
+    deck = next((d for d in anki_client.get_decks() if d.name == deck_name), None)
+    if not deck:
+        deck = anki_client.create_deck(deck_name)
 
-    # Determine target language - don't hardcode to Chinese
-    target_lang = get_target_language(source_lang, target_lang)
-    if verbose:
-        console.print(f"[blue]Target language: {target_lang}[/blue]")
-
-    # Get note type using our helper function
-    selected_note_type = select_note_type(anki_client, note_type)
-
-    # Get field names
-    field_names = anki_client.get_field_names(selected_note_type)
-
-    # Create language state for REPL mode if not provided
-    if state is None:
-        state = LanguageState()
+    # Get the model
+    # Use select_note_type logic if name is 'default' or not provided
+    if note_type_name and note_type_name.lower() != "default":
+        try:
+            # Try to get the model by the provided name first
+            model = anki_client.get_model_by_name(note_type_name)
+            console.print(f"[bold green]Using specified note type:[/bold green] {model.name}")
+        except AnkiConnectError:
+            # If specific name not found, fall back to selection logic
+            console.print(
+                f"[bold yellow]Specified note type '{note_type_name}' not found. Using selection logic.[/bold yellow]"
+            )
+            model = select_note_type(anki_client, note_type_name)
+    else:
+        # Handles None or 'default' case - uses saved config or prompts user
+        model = select_note_type(anki_client, note_type_name)
 
     try:
-        # Use source_lang if provided
-        Language(source_lang) if source_lang else None
-        if verbose and source_lang:
-            console.print(f"[blue]Source language: {source_lang}[/blue]")
+        # Use source_lang if provided, otherwise detect
+        detected_source_lang = source_lang
+        if not detected_source_lang:
+            # Use language detection with context if available
+            if state and state.last_source_lang:
+                # Use previous source language as a hint
+                detected_source_lang = detect_language(sentence_text, hint=state.last_source_lang)
+            else:
+                detected_source_lang = detect_language(sentence_text)
 
-        # Pass the style parameter to the translation service
-        translation = translation_service.translate(sentence, style=style)
+        # Determine target language
+        detected_target_lang = get_target_language(detected_source_lang, target_lang)
 
-        # Determine the source language (the language of 'sentence')
-        detected = None
-        try:
-            languages = contextual_detect([sentence])
-            if languages and languages[0]:
-                detected = Language(languages[0])
-                if verbose:
-                    console.print(f"\n[blue]Detected language: {detected}[/blue]")
-        except LanguageDetectionError:
-            if verbose:
-                console.print("\n[yellow]Could not detect language of the original text[/yellow]")
+        # Update language state if provided
+        if state:
+            state.last_source_lang = detected_source_lang
+            state.last_target_lang = detected_target_lang
 
-        if style and verbose:
-            console.print(f"Style: {style}")
+        # Translate the sentence
+        translation = translation_service.translate(sentence_text, style=style)
 
-        # Use the shared function to add the translation to Anki
-        add_translation_to_anki(
-            sentence=sentence,
-            hanzi=translation.hanzi,
-            pinyin=translation.pinyin,
-            deck_name=deck_name,
-            note_type=selected_note_type,
-            field_names=field_names,
-            anki_client=anki_client,
-            audio_service=audio_service,
-            target_lang=target_lang,
-            tags=tags,
-            dry_run=dry_run,
-            verbose=verbose,
-            detected_lang=detected,
+        # Generate audio if audio service is available
+        audio_path = None
+        if audio_service:
+            try:
+                audio_path = audio_service.generate_audio_file(translation.hanzi)
+            except AudioGenerationError as e:
+                console.print(f"[bold yellow]Warning:[/bold yellow] {e}")
+
+        # Create a Sentence object
+        sentence = Sentence(
+            text=translation.english,
+            translation=translation.hanzi,
+            pronunciation=translation.pinyin,
+            audio=audio_path,
+            source_lang=detected_source_lang,
+            target_lang=detected_target_lang,
+            pronunciation_script="Pinyin",
         )
-    except LanguageDetectionError as e:
-        if verbose:
-            console.print(f"\n[red]Error: {e}[/red]")
-        raise
 
+        # Add the sentence to Anki
+        note_tags = [tag.strip() for tag in tags.split(",")] if tags else ["add2anki"]
+        add_sentence(sentence, deck, model, anki_client, note_tags, dry_run, verbose)
 
-def get_target_language(source_lang: str | None = None, target_lang: str | None = None) -> str:
-    """Determine target language based on source language.
+    except Add2ankiError as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        if debug:
+            import traceback
 
-    Args:
-        source_lang: Optional source language code.
-        target_lang: Optional target language code. If provided, overrides the automatic selection.
+            console.print("[dim]" + traceback.format_exc() + "[/dim]")
 
-    Returns:
-        The target language code.
-    """
-    # If target language is explicitly provided, use it
-    if target_lang:
-        return target_lang
-
-    # Default target language is Chinese if no source language specified
-    if not source_lang:
-        return "zh"
-
-    # Default opposite language mappings
-    language_pairs = {
-        "en": "zh",  # English -> Chinese
-        "zh": "en",  # Chinese -> English
-        "ja": "en",  # Japanese -> English
-        "es": "en",  # Spanish -> English
-        "fr": "en",  # French -> English
-        "de": "en",  # German -> English
-    }
-
-    return language_pairs.get(source_lang, "zh")
+    # Launch Anki if requested and not already running
+    if launch_anki:
+        try:
+            # Check if Anki is already running
+            status, _ = anki_client.check_connection()
+            if not status:
+                # Try to launch Anki
+                console.print("[bold blue]Launching Anki...[/bold blue]")
+                launch_status, launch_message = anki_client.launch_anki()
+                if launch_status:
+                    console.print(f"[bold green]{launch_message}[/bold green]")
+                else:
+                    console.print(f"[bold yellow]Warning:[/bold yellow] {launch_message}")
+        except Exception as e:
+            console.print(f"[bold yellow]Warning:[/bold yellow] Could not launch Anki: {e}")
 
 
 def process_batch(
     sentences: Sequence[str],
-    deck_name: str,
-    anki_client: AnkiClient,
-    translation_service: TranslationService,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None = None,
-    dry_run: bool = False,
-    verbose: bool = False,
-    debug: bool = False,
-    tags: str | None = None,
-    source_lang: str | None = None,
-    target_lang: str | None = None,
-    launch_anki: bool = True,
+    params: Settings,
 ) -> None:
     """Process a batch of sentences and add them to Anki.
 
     Args:
-        sentences: The sentences to process.
-        deck_name: Name of the Anki deck to add the cards to.
-        anki_client: AnkiClient instance.
-        translation_service: TranslationService instance.
-        audio_service: Audio service instance.
-        style: Style of the translation.
-        note_type: Note type to use. If None, will try to find a suitable one.
-        dry_run: If True, don't add the cards to Anki.
-        verbose: If True, show more detailed output.
-        debug: If True, enable debug logging.
-        tags: Comma-separated list of tags to add to the notes.
-        source_lang: Optional source language code. If None, will detect automatically.
-        target_lang: Optional target language code. If None, will be determined automatically.
-        launch_anki: If True, attempt to launch Anki if not running. Default: True.
+        sentences: The sentences to process
+        params: Settings instance containing common parameters
     """
-    if debug:
+    # Extract only needed parameters
+    verbose = params.verbose
+
+    if params.debug:
         logging.basicConfig(level=logging.DEBUG)
 
-    # Launch Anki if needed
-    if launch_anki:
-        anki_client.launch_anki()
-
-    # Determine target language - don't hardcode to Chinese
-    target_lang = get_target_language(source_lang, target_lang)
-    if verbose:
-        console.print(f"[blue]Target language: {target_lang}[/blue]")
-
-    # Get note type using our helper function
-    note_type = select_note_type(anki_client, note_type)
-
-    # Get field names
-    anki_client.get_field_names(note_type)
-
-    # Track statistics for reporting
+    console = Console()  # Use Rich console
     success_count = 0
-    error_count = 0
 
     for sentence in sentences:
-        try:
-            process_sentence(
-                sentence,
-                deck_name,
-                anki_client,
-                translation_service,
-                audio_service,
-                style,
-                note_type,
-                dry_run,
-                verbose,
-                debug,
-                tags,
-                source_lang,
-                target_lang,
-                None,
-                launch_anki,
-            )
-            success_count += 1
-        except Exception as e:
-            console.print(f"[red]Error processing sentence: {e}[/red]")
-            error_count += 1
+        process_sentence(
+            sentence,
+            params,
+        )
+        success_count += 1
 
-    if dry_run:
-        console.print(f"\n[bold yellow]DRY RUN SUMMARY: Would have processed {len(sentences)} sentences[/bold yellow]")
-        console.print(f"[bold yellow]Would have added {success_count} notes[/bold yellow]")
-        if error_count > 0:
-            console.print(f"[bold yellow]Would have encountered {error_count} errors[/bold yellow]")
-    else:
-        console.print(f"\n[bold green]Successfully added {success_count} notes[/bold green]")
-        if error_count > 0:
-            console.print(f"[bold red]Failed to add {error_count} notes[/bold red]")
+    if verbose:
+        console.print(f"[bold green]Successfully processed {success_count} sentences[/bold green]")
 
 
 def process_srt_file(
     file_path: str,
-    deck_name: str,
-    anki_client: AnkiClient,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None = None,
-    dry_run: bool = False,
-    verbose: bool = False,
-    debug: bool = False,
-    tags: str | None = None,
+    params: Settings,
 ) -> None:
-    """Process an SRT subtitle file and add the entries to Anki.
+    """Process an SRT subtitle file and add the subtitles to Anki.
 
     Args:
         file_path: Path to the SRT file
-        deck_name: The name of the Anki deck to add the cards to
-        anki_client: The AnkiClient instance
-        audio_service: The audio service instance
-        style: The style of the translation
-        note_type: Optional note type to use
-        dry_run: If True, don't actually add to Anki
-        verbose: If True, show more detailed output
-        debug: If True, log debug information
-        tags: Optional comma-separated list of tags to add to the note
+        params: Settings instance containing common parameters
+
+    Raises:
+        SRTParsingError: If there's an error parsing the SRT file
+        LanguageDetectionError: If the language of the subtitles can't be determined
+        Add2ankiError: For other errors
     """
+
+    # Unpack parameters for clarity
+    anki_client = params.anki_client
+    translation_service = params.translation_service
+    audio_service = params.audio_service
+    style = params.style
+    note_type_name = params.note_type_name
+    deck_name = params.deck_name
+    dry_run = params.dry_run
+    verbose = params.verbose
+    tags = params.tags
+
+    # Get the deck
+    deck = next((d for d in anki_client.get_decks() if d.name == deck_name), None)
+    if not deck:
+        deck = anki_client.create_deck(deck_name)
+
+    # Get the model
+    if note_type_name:
+        try:
+            # Try to get the model by name
+            model = anki_client.get_model_by_name(note_type_name)
+        except AnkiConnectError:
+            console.print(f"[bold yellow]Note type '{note_type_name}' not found. Using selection.[/bold yellow]")
+            model = select_note_type(anki_client, note_type_name, save_to_config=(not dry_run))
+    else:
+        model = select_note_type(anki_client, note_type_name, save_to_config=(not dry_run))
+
     # Parse the SRT file
     console.print(f"[bold blue]Parsing SRT file:[/bold blue] {file_path}")
 
     try:
         # Parse and filter entries
-        entries = list(filter_srt_entries(parse_srt_file(file_path)))
+        try:
+            entries = list(filter_srt_entries(parse_srt_file(file_path)))
+        except Exception as e:
+            raise SRTParsingError(f"Error parsing SRT file: {e}", file_path=file_path) from e
 
         if not entries:
-            raise Add2ankiError("No valid subtitles found in the SRT file")
+            raise SRTParsingError("No valid subtitles found in the SRT file", file_path=file_path)
 
         console.print(f"[bold green]Found {len(entries)} valid subtitles[/bold green]")
 
@@ -1409,19 +1185,13 @@ def process_srt_file(
         mandarin_count = sum(1 for entry in sample_entries if is_mandarin(entry.text))
 
         if mandarin_count / len(sample_entries) < 0.5:
-            raise Add2ankiError("The SRT file does not appear to contain Mandarin Chinese subtitles")
-
-        # Create translation service for translating Mandarin to English
-        translation_service = TranslationService()
+            raise LanguageDetectionError(
+                "The SRT file does not appear to contain Mandarin Chinese subtitles",
+                text=sample_entries[0].text if sample_entries else "",
+            )
 
         # Load or create configuration
         config = load_config()
-
-        # Get note type using our helper function
-        selected_note_type = select_note_type(anki_client, note_type, save_to_config=(not dry_run))
-
-        # Get field mappings for the selected note type
-        field_names = anki_client.get_field_names(selected_note_type)
 
         # Update the last used deck in config
         config.deck_name = deck_name
@@ -1448,134 +1218,111 @@ def process_srt_file(
         skip_count = 0
 
         for i, entry in enumerate(entries, 1):
-            try:
-                console.print(f"\n[bold blue]Processing subtitle {i} of {len(entries)}[/bold blue]")
+            console.print(f"\n[bold blue]Processing subtitle {i} of {len(entries)}[/bold blue]")
 
-                if verbose:
-                    console.print(f"[blue]Time: {entry.start_time} → {entry.end_time}[/blue]")
+            if verbose:
+                console.print(f"[blue]Time: {entry.start_time} → {entry.end_time}[/blue]")
 
-                console.print(f"[bold]Original (Mandarin):[/bold] {entry.text}")
+            console.print(f"[bold]Original (Mandarin):[/bold] {entry.text}")
 
-                # Create reverse translation (Mandarin to English)
+            # Create reverse translation (Mandarin to English)
+            # Prepare style instruction
+            style_instruction = ""
+            if style == "formal":
+                style_instruction = " Use formal, literary language in the English translation."
+            elif style == "conversational":
+                style_instruction = " Use natural, conversational language in the English translation."
+            elif style == "written":
+                style_instruction = " Use clear, written language suitable for reading in the English translation."
+
+            response = translation_service.client.chat.completions.create(
+                model=translation_service.model,
+                response_format={"type": "json_object"},
+                messages=[
+                    {
+                        "role": "system",
+                        "content": f"You are a helpful assistant that translates Mandarin Chinese to English. "
+                        f"Provide the translation with the original Chinese (hanzi), pinyin romanization, "
+                        f"and the English translation.{style_instruction} "
+                        f"Respond with a JSON object with fields 'hanzi', 'pinyin', and 'english'.",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Translate the following Mandarin Chinese text to English: {entry.text}",
+                    },
+                ],
+            )
+
+            # Parse the response content as JSON
+            import json
+
+            content = response.choices[0].message.content
+            if not content:
+                raise Add2ankiError("Empty response from OpenAI API")
+
+            data = json.loads(content)
+
+            # Extract fields
+            hanzi = data.get("hanzi", entry.text)
+            pinyin = data.get("pinyin", "")
+            english = data.get("english", "")
+
+            # Generate audio for the Mandarin text (skip in dry-run mode)
+            audio_path = None
+
+            if not dry_run and audio_service is not None:
+                console.print(f"[bold blue]Generating audio for:[/bold blue] {hanzi}")
                 try:
-                    # Re-purpose translation service by swapping input/output
-                    # We'll send Mandarin text and instruct to translate to English
-                    # Include the style parameter in the system message
-                    style_instruction = ""
-                    if style == "formal":
-                        style_instruction = " Use formal, literary language in the English translation."
-                    elif style == "conversational":
-                        style_instruction = " Use natural, conversational language in the English translation."
-                    elif style == "written":
-                        style_instruction = (
-                            " Use clear, written language suitable for reading in the English translation."
-                        )
+                    audio_path = audio_service.generate_audio_file(hanzi)
+                except AudioGenerationError as e:
+                    console.print(f"[bold red]Error generating audio:[/bold red] {e}")
+                    # Continue without audio
 
-                    response = translation_service.client.chat.completions.create(
-                        model=translation_service.model,
-                        response_format={"type": "json_object"},
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": f"You are a helpful assistant that translates Mandarin Chinese to English. "
-                                f"Provide the translation with the original Chinese (hanzi), pinyin romanization, "
-                                f"and the English translation.{style_instruction} "
-                                f"Respond with a JSON object with fields 'hanzi', 'pinyin', and 'english'.",
-                            },
-                            {
-                                "role": "user",
-                                "content": f"Translate the following Mandarin Chinese text to English: {entry.text}",
-                            },
-                        ],
-                    )
+            # Create a Sentence object
+            subtitle_sentence = create_sentence(
+                text=english,  # English is the source language for SRT
+                translation=hanzi,  # Hanzi is the translated text
+                pronunciation=pinyin,  # Pinyin for pronunciation
+                audio_path=audio_path,  # Audio path if generated
+                source_lang="en",  # Source language is English
+                target_lang="zh",  # Target language is Chinese
+                pronunciation_script="Pinyin",
+            )
 
-                    # Parse the response content as JSON
-                    import json
+            # Show preview in dry run mode
+            if dry_run:
+                console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck.name}'")
+                console.print(f"[bold yellow]Note type:[/bold yellow] {model.name}")
+                console.print(f"[bold yellow]Original text:[/bold yellow] {english}")
+                console.print(f"[bold yellow]Translation:[/bold yellow] {hanzi}")
+                console.print(f"[bold yellow]Pinyin:[/bold yellow] {pinyin}")
+                if audio_path:
+                    console.print(f"[bold yellow]Audio:[/bold yellow] {os.path.basename(audio_path)}")
+                if note_tags:
+                    console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
+                else:
+                    console.print("[bold yellow]Tags:[/bold yellow] none")
+                success_count += 1
+                continue
 
-                    content = response.choices[0].message.content
-                    if not content:
-                        raise Add2ankiError("Empty response from OpenAI API")
+            try:
+                # Add the sentence using our new function
+                note = add_sentence(
+                    sentence=subtitle_sentence,
+                    deck=deck,
+                    model=model,
+                    anki_client=anki_client,
+                    tags=note_tags,
+                    dry_run=dry_run,
+                    verbose=verbose,
+                )
 
-                    data = json.loads(content)
-
-                    # Extract fields
-                    hanzi = data.get("hanzi", entry.text)
-                    pinyin = data.get("pinyin", "")
-                    english = data.get("english", "")
-
-                    # Generate audio for the Mandarin text (skip in dry-run mode)
-                    audio_path = None
-                    audio_config = None
-
-                    if not dry_run:
-                        console.print(f"[bold blue]Generating audio for:[/bold blue] {hanzi}")
-                        audio_path = audio_service.generate_audio_file(hanzi) if audio_service is not None else None
-
-                        # Prepare audio field
-                        sound_field = field_names[2] if len(field_names) > 2 else "Sound"
-                        audio_config = create_audio_config(
-                            audio_path, field_names, [sound_field] if sound_field in field_names else ["Sound"]
-                        )
-                    else:
-                        # In dry-run mode, just create a placeholder for display
-                        audio_config = {
-                            "filename": f"[Would generate audio for '{hanzi}']",
-                            "path": "[dry-run-placeholder]",
-                            "fields": ["Sound"],
-                        }
-
-                    # Prepare fields for the note
-                    fields: dict[str, str] = {}
-                    hanzi_field = field_names[0] if field_names else "Hanzi"
-                    fields[hanzi_field] = hanzi
-
-                    pinyin_field = field_names[1] if len(field_names) > 1 else "Pinyin"
-                    fields[pinyin_field] = pinyin
-
-                    english_field = field_names[2] if len(field_names) > 2 else "English"
-                    fields[english_field] = english
-
-                    # Get field names for the selected note type
-                    field_names = [hanzi_field, pinyin_field, english_field]
-
-                    # Show preview in dry run mode
-                    if dry_run:
-                        console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
-                        note_type_str = selected_note_type or "Chinese English -> Hanzi"
-                        console.print(f"[bold yellow]Note type:[/bold yellow] {note_type_str}")
-                        console.print(f"[bold yellow]Fields:[/bold yellow] {fields}")
-                        console.print(f"[bold yellow]Audio:[/bold yellow] {audio_config['filename']}")
-                        if note_tags:
-                            console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
-                        else:
-                            console.print("[bold yellow]Tags:[/bold yellow] none")
-                        success_count += 1
-                        continue
-
-                    # Add the note to Anki
-                    note_id = anki_client.add_note(
-                        deck_name=deck_name,
-                        note_type=selected_note_type or "Chinese English -> Hanzi",
-                        fields=fields,
-                        audio={
-                            "path": str(audio_path) if audio_path is not None else "",
-                            "filename": os.path.basename(audio_path) if audio_path is not None else "",
-                            "fields": [
-                                field for field in field_names if "sound" in field.lower() or "audio" in field.lower()
-                            ],
-                        },
-                        tags=note_tags,
-                    )
-
-                    console.print(f"[bold green]✓ Added note with ID:[/bold green] {note_id}")
+                if note:
                     success_count += 1
-
-                except Add2ankiError as e:
-                    console.print(f"[bold red]Error processing subtitle {i}:[/bold red] {e}")
+                else:
                     error_count += 1
-
-            except Exception as e:
-                console.print(f"[bold red]Error processing subtitle {i}:[/bold red] {e}")
+            except Add2ankiError as e:
+                console.print(f"[bold red]Error adding subtitle {i}:[/bold red] {e}")
                 error_count += 1
 
         # Show summary
@@ -1602,122 +1349,67 @@ def process_srt_file(
 
 def process_text_file(
     path: str,
-    deck: str,
-    anki_client: AnkiClient,
-    translation_service: TranslationService,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None,
-    dry_run: bool,
-    verbose: bool,
-    debug: bool,
-    tags: str | None,
-    source_lang: str | None,
-    target_lang: str | None,
-    launch_anki: bool,
+    params: Settings,
 ) -> None:
-    """Process a text file: strip lines, remove comments, ignore blanks, then call process_batch."""
+    """Process a text file containing sentences to add to Anki.
+
+    Args:
+        path: Path to the text file
+        params: Settings instance containing common parameters
+    """
     try:
         with open(path, encoding="utf-8") as f:
-            lines = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
-        if not lines:
-            console.print("[yellow]Warning: No sentences found in the file[/yellow]")
-            return
-        if verbose:
-            if source_lang:
-                console.print(f"[blue]Source language: {source_lang}[/blue]")
-            if target_lang:
-                console.print(f"[blue]Target language: {target_lang}[/blue]")
+            content = f.read()
 
-        # Just call the existing process_batch function
-        process_batch(
-            lines,
-            deck,
-            anki_client,
-            translation_service,
-            audio_service,
-            style,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-            source_lang,
-            target_lang,
-            launch_anki,
-        )
+        # Split into lines and clean up
+        lines: list[str] = []
+        for line in content.splitlines():
+            # Remove comments and strip whitespace
+            line = line.split("#")[0].strip()
+            if line:  # Skip empty lines
+                lines.append(line)
+
+        if params.verbose:
+            console.print(f"[bold blue]Found {len(lines)} sentences in {path}[/bold blue]")
+
+        # Process the lines
+        if lines:  # Only process if there are lines to process
+            process_batch(lines, params)
+        elif params.verbose:
+            console.print("[yellow]No sentences found in file (empty or only comments)[/yellow]")
     except OSError as e:
         console.print(f"[red]Error reading file {path}: {e}[/red]")
-    except Add2ankiError as e:
-        console.print(f"[red]Error reading file {path}: {e}[/red]")
+        raise click.Abort() from e
 
 
 def process_file(
     path: str,
-    deck: str,
-    anki_client: AnkiClient,
-    translation_service: TranslationService,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None,
-    dry_run: bool,
-    verbose: bool,
-    debug: bool,
-    tags: str | None,
-    source_lang: str | None,
-    target_lang: str | None,
-    launch_anki: bool,
+    params: Settings,
 ) -> None:
-    ext = os.path.splitext(path)[1].lower()
+    """Process a file and add its contents to Anki.
+
+    Args:
+        path: Path to the file
+        params: Settings instance containing common parameters
+    """
+    # Check if the file exists
     if not os.path.exists(path):
-        print(f"[red]File does not exist: {path}[/red]")
+        console.print(f"[bold red]Error:[/bold red] File not found: {path}")
         return
-    if ext == ".srt":
-        process_srt_file(
-            path,
-            deck,
-            anki_client,
-            audio_service,
-            style,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-        )
-    elif ext in (".csv", ".tsv"):
-        process_tabular_file(
-            path,
-            deck,
-            anki_client,
-            audio_service,
-            style,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-        )
-    elif ext in (".txt", ".text"):
-        process_text_file(
-            path,
-            deck,
-            anki_client,
-            translation_service,
-            audio_service,
-            style,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-            source_lang,
-            target_lang,
-            launch_anki,
-        )
+
+    # Process based on file extension
+    file_ext = os.path.splitext(path)[1].lower()
+
+    if file_ext in [".csv", ".tsv"]:
+        from add2anki.tabular_data import process_tabular_file
+
+        process_tabular_file(path, params)
+    elif file_ext == ".srt":
+        process_srt_file(path, params)
+    elif file_ext == ".txt" or file_ext == ".md":
+        process_text_file(path, params)
     else:
-        print(f"[red]Unsupported file extension: {ext}[/red]")
-        return
+        console.print(f"[bold red]Error:[/bold red] Unsupported file type: {file_ext}")
 
 
 def classify_positional_args(args: tuple[str, ...]) -> PositionalArgKind:
@@ -1763,125 +1455,52 @@ def classify_positional_args(args: tuple[str, ...]) -> PositionalArgKind:
 
 
 def interactive_add(
-    deck: str,
-    anki_client: AnkiClient,
-    translation_service: TranslationService,
-    audio_service: AudioGenerationService | None,
-    style: StyleType,
-    note_type: str | None,
-    dry_run: bool,
-    verbose: bool,
-    debug: bool,
-    tags: str | None,
-    source_lang: str | None,
-    target_lang: str | None,
-    launch_anki: bool = True,
+    params: Settings,
+    state: LanguageState | None = None,
 ) -> None:
-    """Prompt for sentences interactively, using LanguageState for context-aware language detection.
+    """Interactive mode for adding cards to Anki.
 
     Args:
-        deck: Name of the Anki deck to add the cards to
-        anki_client: AnkiClient instance
-        translation_service: TranslationService instance
-        audio_service: Audio service instance
-        style: Style of the translation
-        note_type: Note type to use. If None, will try to find a suitable one
-        dry_run: If True, don't actually add to Anki
-        verbose: If True, show more detailed output
-        debug: If True, log debug information
-        tags: Comma-separated list of tags to add to the note
-        source_lang: Optional source language code. If None, will detect automatically
-        target_lang: Optional target language code. If None, will be determined automatically
-        launch_anki: If True, attempt to launch Anki if not running. Default: True
+        params: Settings instance containing common parameters.
+        state: Optional language state for REPL mode context.
     """
-    state = LanguageState()
+    # Extract only needed parameters
+    anki_client = params.anki_client
+    verbose = params.verbose
+    launch_anki = params.launch_anki
+
+    if params.debug:
+        logging.basicConfig(level=logging.DEBUG)
+
+    state = state or LanguageState()
 
     # Launch Anki if needed
     if launch_anki:
         anki_client.launch_anki()
 
-    selected_note_type = select_note_type(anki_client, note_type)
+    # Start REPL
+    console = Console()
+    console.print("[bold blue]Interactive mode - enter sentences to add to Anki[/bold blue]")
+    console.print("[bold blue]Type 'exit', 'quit', or press Ctrl+D to exit[/bold blue]")
 
-    # Get field names
-    field_names = anki_client.get_field_names(selected_note_type)
-
-    # Determine target language
-    target_lang_str = get_target_language(source_lang, target_lang)
-
-    try:
-        while True:
-            try:
-                sentence = input("Enter a sentence to add to Anki (or press Enter to quit): ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
-            if not sentence:
+    while True:
+        try:
+            # Get input from user
+            sentence = Prompt.ask("\n[bold green]Enter a sentence[/bold green]")
+            if sentence.lower() in ("exit", "quit"):
                 break
 
-            try:
-                # Translate the sentence
-                translation = translation_service.translate(sentence, style=style)
+            # Process the sentence
+            process_sentence(sentence, params, state)
 
-                # Detect language if source_lang is not provided
-                detected = None
-                try:
-                    if not source_lang:
-                        languages = contextual_detect([sentence])
-                        if languages and languages[0]:
-                            detected = languages[0]
-                            if verbose:
-                                console.print(f"[blue]Detected language: {detected}[/blue]")
-                except LanguageDetectionError:
-                    console.print("[yellow]Could not detect language automatically[/yellow]")
-
-                # Add translation to Anki
-                add_translation_to_anki(
-                    sentence=sentence,
-                    hanzi=translation.hanzi,
-                    pinyin=translation.pinyin,
-                    deck_name=deck,
-                    note_type=selected_note_type,
-                    field_names=field_names,
-                    anki_client=anki_client,
-                    audio_service=audio_service,
-                    target_lang=target_lang_str,
-                    tags=tags,
-                    dry_run=dry_run,
-                    verbose=verbose,
-                    detected_lang=detected,
-                )
-
-                # Update state
-                if detected:
-                    state.record_language(Language(detected))
-
-                if verbose:
-                    console.print(f"Detected language: {state.detected_language}")
-                    console.print(f"Primary languages: {state.primary_languages}")
-
-            except LanguageDetectionError as e:
-                console.print(f"[red]Language detection error: {e}[/red]")
-                lang = input("Enter the source language code (e.g. 'en', 'zh'): ").strip()
-                if lang:
-                    # Try again with the specified language
-                    translation = translation_service.translate(sentence, style=style)
-                    add_translation_to_anki(
-                        sentence=sentence,
-                        hanzi=translation.hanzi,
-                        pinyin=translation.pinyin,
-                        deck_name=deck,
-                        note_type=selected_note_type,
-                        field_names=field_names,
-                        anki_client=anki_client,
-                        audio_service=audio_service,
-                        target_lang=target_lang_str,
-                        tags=tags,
-                        dry_run=dry_run,
-                        verbose=verbose,
-                        detected_lang=lang,
-                    )
-    except Add2ankiError as e:
-        console.print(f"[red]Error in interactive mode: {e}[/red]")
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[bold blue]Exiting...[/bold blue]")
+            break
+        except Exception as e:
+            if verbose:
+                console.print_exception()
+            else:
+                console.print(f"[bold red]Error: {e}[/bold red]")
 
 
 @click.command()
@@ -2005,7 +1624,7 @@ def main(
         v = importlib.metadata.version("add2anki")
         click.echo(v)
         return
-    if version:
+    elif version:
         v = importlib.metadata.version("add2anki")
         click.echo(f"add2anki version {v}")
         return
@@ -2026,92 +1645,55 @@ def main(
 
     # Get deck name
     config = load_config()
-    if deck == "default" and config.deck_name:
-        deck = config.deck_name
-        console.print(f"[bold green]Using previously saved deck:[/bold green] {deck}")
-    elif deck:
-        console.print(f"[bold green]Using specified deck:[/bold green] {deck}")
-    else:
-        try:
-            # Use the select_deck function to handle deck selection
-            deck = select_deck(anki_client)
-        except Add2ankiError as e:
-            console.print(f"[red]Error: {e}[/red]")
-            return
+    if deck is None or deck.lower() == "default":
+        # No deck specified, use saved deck or prompt
+        deck = config.deck_name if config.deck_name is not None else select_deck(anki_client)
 
-    # Cast style to StyleType
+    # Create translation service
+    translation_service = TranslationService()
+
+    # Create audio service if needed
+    audio_service = create_audio_service(audio_provider) if audio_provider != "none" else None
+
+    # Convert style string to StyleType
     style_type = cast(StyleType, style)
 
-    # Process positional arguments
-    try:
-        arg_info = classify_positional_args(sentences)
-    except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+    # Create a single Settings instance to pass to all functions
+    params = Settings(
+        deck_name=deck,
+        deck=None,
+        anki_client=anki_client,
+        translation_service=translation_service,
+        audio_service=audio_service,
+        style=style_type,
+        note_type_name=note_type,
+        note_type=None,
+        dry_run=dry_run,
+        verbose=verbose,
+        debug=debug,
+        tags=tags,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        launch_anki=launch_anki,
+    )
+
+    # Process file if provided
+    if file:
+        process_file(file, params)
         return
 
-    # Create services once
-    translation_service = TranslationService()
-    audio_service = None if audio_provider == "none" else create_audio_service(audio_provider)
-
-    if version:
-        v = importlib.metadata.version("add2anki")
-        click.echo(f"add2anki version {v}")
-        return
+    # Classify positional arguments
+    arg_info = classify_positional_args(sentences)
 
     if arg_info["mode"] == "interactive":
-        interactive_add(
-            deck,
-            anki_client,
-            translation_service,
-            audio_service,
-            style_type,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-            source_lang,
-            target_lang,
-            launch_anki,
-        )
+        interactive_add(params)
         return
     elif arg_info["mode"] == "paths":
         for path in arg_info["values"]:
-            process_file(
-                path,
-                deck,
-                anki_client,
-                translation_service,
-                audio_service,
-                style_type,
-                note_type,
-                dry_run,
-                verbose,
-                debug,
-                tags,
-                source_lang,
-                target_lang,
-                launch_anki,
-            )
+            process_file(path, params)
         return
     elif arg_info["mode"] == "sentences":
-        # ...
-        process_batch(
-            arg_info["values"],
-            deck,
-            anki_client,
-            translation_service,
-            audio_service,
-            style_type,
-            note_type,
-            dry_run,
-            verbose,
-            debug,
-            tags,
-            source_lang,
-            target_lang,
-            launch_anki,
-        )
+        process_batch(arg_info["values"], params)
         return
 
 

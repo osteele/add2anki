@@ -30,6 +30,8 @@ class LanguageState:
     detected_language: Language | None = None
     language_history: dict[Language, int] | None = None
     primary_languages: list[Language] | None = None
+    last_source_lang: str | None = None
+    last_target_lang: str | None = None
 
     def __post_init__(self) -> None:
         """Initialize language history."""

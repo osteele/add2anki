@@ -2,7 +2,7 @@
 
 import pathlib
 import re
-from collections.abc import Iterator
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from add2anki.exceptions import Add2ankiError
@@ -58,7 +58,7 @@ def strip_speaker_name(text: str) -> str:
     return text
 
 
-def parse_srt_file(file_path: str | pathlib.Path) -> Iterator[SrtEntry]:
+def parse_srt_file(file_path: str | pathlib.Path) -> Sequence[SrtEntry]:
     """Parse an SRT file and yield subtitle entries.
 
     Args:
@@ -82,6 +82,7 @@ def parse_srt_file(file_path: str | pathlib.Path) -> Iterator[SrtEntry]:
     # Split content into subtitle blocks (separated by double newlines)
     subtitle_blocks = re.split(r"\n\s*\n", content.strip())
 
+    entries: list[SrtEntry] = []
     for block in subtitle_blocks:
         if not block.strip():
             continue
@@ -106,19 +107,22 @@ def parse_srt_file(file_path: str | pathlib.Path) -> Iterator[SrtEntry]:
         # Remaining lines are the subtitle text
         text = " ".join(lines[2:]).strip()
 
-        yield SrtEntry(index, start_time, end_time, text)
+        entries.append(SrtEntry(index, start_time, end_time, text))
+
+    return entries
 
 
-def filter_srt_entries(entries: Iterator[SrtEntry]) -> Iterator[SrtEntry]:
+def filter_srt_entries(entries: Sequence[SrtEntry]) -> Sequence[SrtEntry]:
     """Filter SRT entries to remove single-word subtitles and duplicates.
 
     Args:
-        entries: Iterator of SrtEntry objects
+        entries: Sequence of SrtEntry objects
 
     Yields:
         Filtered SrtEntry objects with duplicates removed
     """
     seen_texts: set[str] = set()
+    cleaned_entries: list[SrtEntry] = []
 
     for entry in entries:
         # Strip speaker names if present
@@ -141,4 +145,6 @@ def filter_srt_entries(entries: Iterator[SrtEntry]) -> Iterator[SrtEntry]:
             continue
 
         seen_texts.add(normalized_text)
-        yield cleaned_entry
+        cleaned_entries.append(cleaned_entry)
+
+    return cleaned_entries
