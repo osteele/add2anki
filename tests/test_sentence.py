@@ -7,7 +7,6 @@ import pytest
 
 from add2anki.anki_client import Deck, Model, Note
 from add2anki.cli import (
-    LANGUAGE_CODE_TO_NAME,
     SPECIAL_FIELD_NAMES,
     Sentence,
     add_sentence,
@@ -16,10 +15,10 @@ from add2anki.cli import (
 from add2anki.exceptions import (
     DeckError,
     FieldMappingError,
-    InvalidArgumentError,
     ModelError,
     SentenceError,
 )
+from add2anki.language_detection import LanguageCode
 
 
 def test_create_sentence_default_values() -> None:
@@ -58,21 +57,21 @@ def test_create_sentence_with_pronunciation() -> None:
 def test_create_sentence_japanese() -> None:
     """Test creating a Japanese Sentence."""
     sentence = create_sentence(
-        text="Hello",
-        translation="こんにちは",
-        pronunciation="Konnichiwa",
-        source_lang="en",
-        target_lang="ja",
-        pronunciation_script="Hiragana",
+        text="Konnichiwa",
+        translation="Hello",
+        pronunciation=None,  # No pronunciation provided
+        source_lang=LanguageCode("ja"),
+        target_lang=LanguageCode("en"),
+        pronunciation_script=None,
     )
 
-    assert sentence.text == "Hello"
-    assert sentence.translation == "こんにちは"
-    assert sentence.pronunciation == "Konnichiwa"
+    assert sentence.text == "Konnichiwa"
+    assert sentence.translation == "Hello"
+    assert sentence.pronunciation is None
     assert sentence.audio is None
-    assert sentence.source_lang == "en"
-    assert sentence.target_lang == "ja"
-    assert sentence.pronunciation_script == "Hiragana"
+    assert sentence.source_lang == LanguageCode("ja")
+    assert sentence.target_lang == LanguageCode("en")
+    assert sentence.pronunciation_script is None
 
 
 def test_sentence_direct_instantiation() -> None:
@@ -82,8 +81,8 @@ def test_sentence_direct_instantiation() -> None:
         translation="你好",
         pronunciation="Nǐ hǎo",
         audio="/path/to/audio.mp3",
-        source_lang="en",
-        target_lang="zh",
+        source_lang=LanguageCode("en"),
+        target_lang=LanguageCode("zh"),
         pronunciation_script="Pinyin",
     )
 
@@ -91,8 +90,8 @@ def test_sentence_direct_instantiation() -> None:
     assert sentence.translation == "你好"
     assert sentence.pronunciation == "Nǐ hǎo"
     assert sentence.audio == "/path/to/audio.mp3"
-    assert sentence.source_lang == "en"
-    assert sentence.target_lang == "zh"
+    assert sentence.source_lang == LanguageCode("en")
+    assert sentence.target_lang == LanguageCode("zh")
     assert sentence.pronunciation_script == "Pinyin"
 
 
@@ -234,8 +233,8 @@ def test_add_sentence_validation_errors() -> None:
         translation="你好",
         pronunciation="Nǐ hǎo",
         audio=None,
-        source_lang="en",
-        target_lang="zh",
+        source_lang=LanguageCode("en"),
+        target_lang=LanguageCode("zh"),
         pronunciation_script=None,  # Missing script but has pronunciation
     )
 
@@ -263,21 +262,8 @@ def test_add_sentence_validation_errors() -> None:
         )
 
     # Test unknown language code
-    sentence_unknown_lang = Sentence(
-        text="Hello",
-        translation="你好",
-        source_lang="xyz",  # Invalid language code
-        target_lang="zh",
-    )
-
-    with pytest.raises(InvalidArgumentError) as excinfo:
-        add_sentence(
-            sentence=sentence_unknown_lang,
-            deck=deck,
-            model=model,
-            anki_client=MagicMock(),
-        )
-    assert "xyz" in str(excinfo.value)  # Error message should mention the invalid code
+    with pytest.raises(ValueError, match="xyz"):
+        LanguageCode("xyz")
 
 
 def test_add_sentence_anki_errors() -> None:
@@ -373,8 +359,8 @@ def test_add_sentence_dry_run() -> None:
 def test_language_code_mappings() -> None:
     """Test the language code to name mappings."""
     # Verify basic mapping
-    assert LANGUAGE_CODE_TO_NAME["en"] == "English"
-    assert LANGUAGE_CODE_TO_NAME["zh"] == "Chinese"
+    assert LanguageCode("en") == "en"
+    assert LanguageCode("zh") == "zh"
 
     # Check special field names
     assert "Hanzi" in SPECIAL_FIELD_NAMES["zh"]

@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+import langcodes
 from contextual_langdetect import contextual_detect
 
 from add2anki.exceptions import LanguageDetectionError
@@ -10,14 +11,37 @@ from add2anki.translation import TranslationService
 
 
 # Type aliases
-class Language(str):
+class LanguageCode(str):
     """A two-or three-letter ISO 639-1 language code."""
 
-    def __new__(cls, code: str) -> "Language":
+    def __new__(cls, code: str) -> "LanguageCode":
         """Create a new Language instance with validation."""
-        if not (2 <= len(code) <= 3) or not code.isalpha() or not code.islower():
-            raise ValueError(f"Invalid language code: {code}. Must be a two-letter ISO 639-1 code.")
+        if not (2 <= len(code) <= 3) or not code.isalpha() or not code.islower() or not langcodes.tag_is_valid(code):
+            raise ValueError(f"Invalid language code: {code}. Must be a two- or three-letter ISO 639-1 code.")
         return super().__new__(cls, code)
+
+    @staticmethod
+    def from_name(language_name: str) -> "LanguageCode":
+        lang = langcodes.find(language_name)
+        return LanguageCode(lang.language)
+
+    @staticmethod
+    def from_string(language_name: str) -> "LanguageCode":
+        """Create a LanguageCode from a language code or name."""
+        try:
+            return LanguageCode(language_name)
+        except ValueError:
+            try:
+                return LanguageCode.from_name(language_name)
+            except LookupError as e:
+                # Convert LookupError to ValueError for consistent error handling
+                raise ValueError(f"Invalid language name or code: {language_name}") from e
+
+    def __str__(self) -> str:
+        return self
+
+    def __repr__(self) -> str:
+        return f"LanguageCode('{self}')"
 
 
 TranslationCallback = Callable[[str, str, str], None]
@@ -27,9 +51,9 @@ TranslationCallback = Callable[[str, str, str], None]
 class LanguageState:
     """State for language detection in REPL mode."""
 
-    detected_language: Language | None = None
-    language_history: dict[Language, int] | None = None
-    primary_languages: list[Language] | None = None
+    detected_language: LanguageCode | None = None
+    language_history: dict[LanguageCode, int] | None = None
+    primary_languages: list[LanguageCode] | None = None
     last_source_lang: str | None = None
     last_target_lang: str | None = None
 
@@ -40,7 +64,7 @@ class LanguageState:
         if self.primary_languages is None:
             self.primary_languages = []
 
-    def record_language(self, language: Language) -> None:
+    def record_language(self, language: LanguageCode) -> None:
         """Record a detected language to build context."""
         if self.language_history is None:
             self.language_history = {}
@@ -61,10 +85,10 @@ class LanguageState:
 
 def process_sentence(
     sentence: str,
-    target_lang: Language,
+    target_lang: LanguageCode,
     translation_service: TranslationService,
     state: LanguageState | None = None,
-    source_lang: Language | None = None,
+    source_lang: LanguageCode | None = None,
     on_translation: TranslationCallback | None = None,
 ) -> None:
     """Process a single sentence, detecting its language and translating if needed.
@@ -97,7 +121,7 @@ def process_sentence(
         if not detected_langs or not detected_langs[0]:
             raise LanguageDetectionError(f"No language detected for: {sentence}")
 
-        detected_lang = Language(detected_langs[0])
+        detected_lang = LanguageCode(detected_langs[0])
 
         # Verify detected language matches specified source language
         if detected_lang != source_lang:
@@ -126,7 +150,7 @@ def process_sentence(
         else:
             raise LanguageDetectionError(f"Failed to detect language for: {sentence}")
     else:
-        detected_lang = Language(detected_langs[0])
+        detected_lang = LanguageCode(detected_langs[0])
 
     # Handle very short text (which may be ambiguous)
     is_ambiguous = len(sentence) < 6  # Short texts are considered potentially ambiguous
@@ -141,7 +165,7 @@ def process_sentence(
         if expected_langs:
             better_langs = contextual_detect([sentence], languages=expected_langs)
             if better_langs and better_langs[0]:
-                detected_lang = Language(better_langs[0])
+                detected_lang = LanguageCode(better_langs[0])
 
     # If ambiguous and no context available, warn the user
     if is_ambiguous and not state:
@@ -165,9 +189,9 @@ def process_sentence(
 
 def process_batch(
     sentences: Sequence[str],
-    target_lang: Language,
+    target_lang: LanguageCode,
     translation_service: TranslationService,
-    source_lang: Language | None = None,
+    source_lang: LanguageCode | None = None,
     on_translation: TranslationCallback | None = None,
 ) -> None:
     """Process a batch of sentences, detecting languages and translating if needed.
@@ -214,7 +238,7 @@ def process_batch(
         if not language:
             continue
 
-        detected_lang = Language(language)
+        detected_lang = LanguageCode(language)
 
         # Skip if the sentence is already in target language
         if detected_lang == target_lang:
@@ -224,3 +248,39 @@ def process_batch(
         result = translation_service.translate(sentence, style="conversational")
         if on_translation:
             on_translation(sentence, result.hanzi, result.pinyin)
+
+
+def get_system_language() -> LanguageCode:
+    """Get the system language."""
+    return LanguageCode("en")
+
+
+def infer_languages(
+    source_lang: LanguageCode | None,
+    target_lang: LanguageCode | None,
+    sentences: Sequence[str],
+) -> tuple[LanguageCode, LanguageCode]:
+    if source_lang and target_lang:
+        if source_lang == target_lang:
+            raise LanguageDetectionError("Source and target languages must be different")
+        return source_lang, target_lang
+
+    resolved_source = source_lang
+    if resolved_source is None:
+        detections = [LanguageCode(lang) for lang in contextual_detect(sentences) if lang]
+        if not detections:
+            raise LanguageDetectionError("No language detections found")
+
+        detection_counts: dict[LanguageCode, int] = {}
+        for detection in detections:
+            detection_counts[detection] = detection_counts.get(detection, 0) + 1
+        resolved_source = max(detection_counts.items(), key=lambda item: item[1])[0]
+
+    resolved_target = target_lang
+    if resolved_target is None:
+        resolved_target = LanguageCode("zh") if resolved_source == "en" else get_system_language()
+
+    if resolved_source == resolved_target:
+        raise LanguageDetectionError("Source and target languages must be different")
+
+    return resolved_source, resolved_target

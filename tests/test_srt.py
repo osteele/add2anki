@@ -91,7 +91,7 @@ def test_process_srt_file_style_type(test_settings: Settings, chinese_basic_mode
         test_settings.style = "formal"
         process_srt_file(
             file_path="test.srt",
-            params=test_settings,
+            settings=test_settings,
         )
 
         # Verify the style parameter was passed correctly
@@ -104,7 +104,7 @@ def test_process_srt_file_style_type(test_settings: Settings, chinese_basic_mode
         test_settings.style = "conversational"
         process_srt_file(
             file_path="test.srt",
-            params=test_settings,
+            settings=test_settings,
         )
 
         # Verify the style parameter was passed correctly
@@ -131,18 +131,16 @@ def test_srt_parsing_error_handling(test_settings: Settings, chinese_basic_model
 
 
 def test_srt_language_detection_error(test_settings: Settings, chinese_basic_model: Model) -> None:
-    """Test language detection error in SRT processing."""
-    # Mock the SRT file content with non-Chinese text
-    srt_content = [SrtEntry(index=1, start_time="00:00:01,000", end_time="00:00:05,000", text="Hello world")]
+    """Test an unsupported detected language in SRT processing."""
+    srt_content = [SrtEntry(index=1, start_time="00:00:01,000", end_time="00:00:05,000", text="こんにちは 世界")]
 
-    # Test with non-Chinese content - should raise LanguageDetectionError
     with (
         patch("add2anki.cli.parse_srt_file", return_value=srt_content),
-        patch("add2anki.cli.is_mandarin", return_value=False),
+        patch("add2anki.language_detection.contextual_detect", return_value=["ja"]),
         patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
         pytest.raises(LanguageDetectionError),
     ):
-        process_srt_file("english.srt", test_settings)
+        process_srt_file("japanese.srt", test_settings)
 
 
 def test_is_mandarin():

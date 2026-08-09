@@ -40,8 +40,15 @@ class TranslationService:
         self.model = model
         self.client = OpenAI(api_key=self.api_key)
 
-    def translate(self, text: str, style: StyleType = "conversational") -> TranslationResult:
-        """Translate English text to Mandarin Chinese with Pinyin.
+    def translate(
+        self,
+        text: str,
+        style: StyleType = "conversational",
+        *,
+        source_lang: str = "en",
+        target_lang: str = "zh",
+    ) -> TranslationResult:
+        """Translate between English and Mandarin Chinese with Pinyin.
 
         Args:
             text: The English text to translate.
@@ -49,6 +56,8 @@ class TranslationService:
                 - "written": More formal, suitable for written text
                 - "formal": Polite and respectful, suitable for formal situations
                 - "conversational": Casual and natural, suitable for everyday conversation (default)
+            source_lang: Source language code. Supported values are ``en`` and ``zh``.
+            target_lang: Target language code. Supported values are ``en`` and ``zh``.
 
         Returns:
             A TranslationResult object containing the translation.
@@ -56,6 +65,14 @@ class TranslationService:
         Raises:
             TranslationError: If there is an error with the translation service.
         """
+        if (source_lang, target_lang) not in {("en", "zh"), ("zh", "en")}:
+            raise TranslationError(
+                f"Unsupported translation direction: {source_lang} to {target_lang}",
+                source_text=text,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
+
         # Create style-specific instructions
         style_instructions = {
             "written": "Use a more formal, literary style suitable for written text. "
@@ -66,20 +83,21 @@ class TranslationService:
             "Use common expressions and colloquial terms where appropriate.",
         }
 
+        direction = "English to Mandarin Chinese" if source_lang == "en" else "Mandarin Chinese to English"
         response = self.client.chat.completions.create(
             model=self.model,
             response_format={"type": "json_object"},
             messages=[
                 {
                     "role": "system",
-                    "content": f"You are a helpful assistant that translates English to Mandarin Chinese. "
-                    f"Provide the translation in both Chinese characters (Hanzi) and Pinyin. "
+                    "content": f"You are a helpful assistant that translates {direction}. "
+                    "Provide the English text, Chinese characters (Hanzi), and Pinyin. "
                     f"{style_instructions[style]} "
                     f"Respond with a JSON object with the fields 'hanzi', 'pinyin', and 'english'.",
                 },
                 {
                     "role": "user",
-                    "content": f"Translate the following English text to Mandarin Chinese: {text}",
+                    "content": f"Translate the following text from {source_lang} to {target_lang}: {text}",
                 },
             ],
         )

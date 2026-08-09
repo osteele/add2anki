@@ -1,43 +1,26 @@
 import csv
 import os
 import pathlib
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 from rich.console import Console
-from rich.table import Table
 
-from add2anki.anki_client import AudioConfig
+from add2anki.anki_client import AnkiClient, AudioConfig, Model, Note
 from add2anki.cli import (
     Settings,
-    add_sentence,
-    check_note_type_compatibility,
     create_audio_config,
-    create_sentence,
-    get_required_field,
-    get_target_language,
-    map_csv_headers_to_anki_fields,
     select_note_type,
 )
 from add2anki.config import load_config, save_config
-from add2anki.exceptions import Add2ankiError, AudioGenerationError, CSVColumnMappingError, FieldMappingError
+from add2anki.exceptions import (
+    Add2ankiError,
+    AudioGenerationError,
+    CSVColumnMappingError,
+    FieldMappingError,
+)
+from add2anki.field_mapping import AnkiFieldName, InputFieldName, find_field_mapping
 
 console = Console()
-
-
-def is_chinese_learning_table(headers: Sequence[str]) -> bool:
-    """Determine if the CSV/TSV table is for Chinese language learning.
-
-    Args:
-        headers: Sequence of column headers from the CSV/TSV file
-
-    Returns:
-        True if the table appears to be for Chinese learning
-    """
-    chinese_indicators = ["chinese", "mandarin", "hanzi"]
-    headers_lower = [h.lower() for h in headers]
-
-    return any(indicator in header for header in headers_lower for indicator in chinese_indicators)
 
 
 def verify_audio_files(file_path: str, rows: list[dict[str, str]], audio_columns: list[str]) -> list[str]:
@@ -74,7 +57,8 @@ def verify_audio_files(file_path: str, rows: list[dict[str, str]], audio_columns
                 else:
                     # Regular file path
                     audio_path = base_dir / audio_value
-                    if not audio_path.exists():
+                    media_path = media_dir / audio_value
+                    if not audio_path.exists() and not media_path.exists():
                         missing_files.append(f"Row {row_num}, '{column}': {audio_value}")
 
     return missing_files
@@ -93,51 +77,90 @@ def find_audio_columns(headers: Sequence[str]) -> list[str]:
     return [header for header in headers if any(indicator in header.lower() for indicator in audio_indicators)]
 
 
+def add_note_from_fields(
+    anki_client: AnkiClient,
+    deck_name: str,
+    model: Model,
+    input_fields: dict[str, str],
+    tags: list[str] | None = None,
+    audio_config: AudioConfig | None = None,
+    verbose: bool = False,
+    field_mapping: Mapping[InputFieldName, AnkiFieldName] | None = None,
+) -> Note | None:
+    """Add a note to Anki using input fields mapped to model fields.
+
+    Args:
+        anki_client: The AnkiClient instance
+        deck_name: Name of the deck to add the note to
+        model: The Anki Model to use
+        input_fields: Dictionary of input field names to values
+        tags: Optional list of tags to add to the note
+        audio_config: Optional audio configuration
+        verbose: Whether to print verbose output
+
+    Returns:
+        The created Note object, or None if creation failed
+
+    Raises:
+        FieldMappingError: If fields can't be properly mapped
+        Add2ankiError: For other errors related to adding notes
+    """
+    # Get the field names for this model
+    model_field_names: list[str] = anki_client.get_field_names(model)
+
+    # Map input field names to model field names
+    # We create a list of input field names from the keys of input_fields
+    input_field_names: list[InputFieldName] = [InputFieldName(field) for field in input_fields]
+
+    # Find field mapping without language inference
+    field_mapping = field_mapping or find_field_mapping(model, input_field_names, allow_unmapped=True)
+
+    if not field_mapping:
+        raise FieldMappingError(
+            f"Could not map input fields to Anki note fields for model '{model.name}'",
+            model_name=model.name,
+            missing_fields=list(model_field_names),
+        )
+
+    # Map the input fields to model fields
+    model_fields: dict[str, str] = {}
+    for input_field, model_field in field_mapping.items():
+        if input_field in input_fields:
+            model_fields[str(model_field)] = input_fields[input_field]
+
+    # Add the note
+    note: Note = anki_client.add_note(
+        deck_name=deck_name,
+        model_name=model.name,
+        fields=model_fields,
+        tags=tags or [],
+        audio=audio_config,
+    )
+
+    return note
+
+
 def process_tabular_file(
     file_path: str,
-    params: Settings,
-    note_type_name: str | None = None,
-    tags: str | None = None,
-    source_lang: str | None = None,
-    target_lang: str | None = None,
-    is_chinese: bool | None = None,
+    settings: Settings,
 ) -> None:
     """Process a CSV or TSV file and add the rows to Anki.
 
     Args:
         file_path: Path to the CSV/TSV file
-        params: Settings instance containing common parameters
-        note_type_name: Optional note type name to use
-        tags: Optional comma-separated list of tags to add to notes
-        source_lang: Optional source language code
-        target_lang: Optional target language code
-        is_chinese: Whether this is for Chinese learning
+        settings: Settings instance containing common parameters
 
     Raises:
         CSVColumnMappingError: If CSV columns can't be mapped to Anki fields
         FieldMappingError: If fields can't be properly mapped
         Add2ankiError: For other errors
     """
-    # Extract parameters
-    deck_name = params.deck_name
-    anki_client = params.anki_client
-    audio_service = params.audio_service
-    note_type_name = note_type_name or str(params.note_type_name)
-    dry_run = params.dry_run
-    verbose = params.verbose
-    tags = tags or params.tags
-    source_lang = source_lang or params.source_lang
-    target_lang = target_lang or params.target_lang
-    translation_service = params.translation_service
+    console = Console()  # Initialize Rich console locally
+    verbose = settings.verbose
+    dry_run = settings.dry_run
 
     # Variables for field mapping
-    source_field = None
-    target_field = None
-    pronunciation_field = None
-    audio_path = None
     error_count = 0
-
-    console = Console()  # Use Rich console
 
     # Determine file type
     file_ext = os.path.splitext(file_path)[1].lower()
@@ -164,8 +187,8 @@ def process_tabular_file(
 
     console.print(f"[bold green]Read {len(rows)} rows from {file_type} file[/bold green]")
 
-    # Check if the table is for Chinese language learning
-    is_chinese = is_chinese_learning_table(headers) if is_chinese is None else is_chinese
+    # We don't need to check for specific language content anymore
+    # The note type selection will use get_semantic_type to highlight fields appropriately
 
     # Verify audio files if applicable
     audio_columns = find_audio_columns(headers)
@@ -184,66 +207,27 @@ def process_tabular_file(
     # Load or create configuration
     config = load_config()
 
-    # Determine target language
-    if source_lang is None:
-        raise ValueError("source_lang must be provided")
-    target_lang = get_target_language(source_lang, target_lang)
-
-    # Determine note type
-    selected_note_type = select_note_type(anki_client, str(note_type_name), is_chinese)
+    # Determine note type based on headers and user preference, not language
+    selected_note_type = select_note_type(settings.anki_client, settings.note_type_name)
 
     # At this point we have a selected note type
-    field_names = anki_client.get_field_names(selected_note_type)
-
-    # Check if this note type is compatible with our CSV headers
-    is_compatible, error_message = check_note_type_compatibility(anki_client, selected_note_type, headers)
-    if not is_compatible:
-        error_message = error_message or "Unknown compatibility issue"
-        model_name = selected_note_type.name if hasattr(selected_note_type, "name") else str(selected_note_type)
-        raise CSVColumnMappingError(
-            f"Note type '{model_name}' is not compatible with CSV columns: {error_message}",
-            csv_file=file_path,
-            missing_columns=[
-                field
-                for field in anki_client.get_field_names(selected_note_type)
-                if field.lower() not in [h.lower() for h in headers]
-            ],
-        )
-
-    # Map CSV/TSV headers to Anki fields
-    field_mapping = map_csv_headers_to_anki_fields(headers, field_names)
-
-    # Check if we have any valid field mappings
+    field_names = settings.anki_client.get_field_names(selected_note_type)
+    input_field_names = [InputFieldName(header) for header in headers]
+    field_mapping = find_field_mapping(selected_note_type, input_field_names, allow_unmapped=True)
     if not field_mapping:
         raise FieldMappingError(
             f"Could not map any headers to Anki fields for note type '{selected_note_type.name}'",
             model_name=selected_note_type.name,
-            missing_fields=field_names,
+            missing_fields=list(headers),
         )
 
-    # Show the field mapping
-    console.print("[bold blue]Field mapping:[/bold blue]")
-    field_table = Table(show_header=True, header_style="bold magenta")
-    field_table.add_column("Anki Field")
-    field_table.add_column("CSV/TSV Column")
-
-    for anki_field, csv_column in field_mapping.items():
-        field_table.add_row(anki_field, csv_column)
-
-    console.print(field_table)
-
-    # Check for any unmapped Anki fields
-    unmapped_fields = [f for f in field_names if f not in field_mapping]
-    if unmapped_fields:
-        console.print(f"[bold yellow]Warning:[/bold yellow] Unmapped Anki fields: {', '.join(unmapped_fields)}")
+    # Show the headers from the CSV file
+    console.print("[bold blue]CSV/TSV headers:[/bold blue]")
+    for header in headers:
+        console.print(f"- {header}")
 
     # Prepare tags
-    note_tags = []
-    if tags is not None:
-        if tags:  # If tags is not empty string
-            note_tags = [tag.strip() for tag in tags.split(",")]
-    else:
-        note_tags = ["add2anki"]
+    note_tags = settings.tags
 
     # Display tags information
     if note_tags:
@@ -258,151 +242,63 @@ def process_tabular_file(
     for row_num, row in enumerate(rows, 1):
         console.print(f"\n[bold blue]Processing row {row_num} of {len(rows)}[/bold blue]")
 
-        # Prepare fields for the note from mapped columns
-        fields: dict[str, str] = {}
-        for anki_field, csv_column in field_mapping.items():
-            if csv_column in row:
-                fields[anki_field] = row[csv_column]
+        # Convert row fields that might be non-string values to strings
+        clean_row: dict[str, str] = {}
+        for header, value in row.items():
+            if value is None:
+                clean_row[header] = ""
+            else:
+                clean_row[header] = str(value)
 
-        #  Combine audio handling for both Chinese and non-Chinese
-        anki_sound_field: str | None = None
-        csv_audio_column: str | None = None
-        for field in field_names:
-            if "sound" in field.lower() or "audio" in field.lower():
-                anki_sound_field = field
-                csv_audio_column = field_mapping.get(anki_sound_field)
-                break
-
+        # Handle audio fields if present
         audio_config: AudioConfig | None = None
-        audio_value_from_csv: str | None = None
+        audio_columns = find_audio_columns(headers)
 
-        if anki_sound_field and csv_audio_column and csv_audio_column in row:
-            audio_value_from_csv = row.get(csv_audio_column)
+        for audio_column in audio_columns:
+            if row.get(audio_column):
+                audio_value = row[audio_column]
+                audio_field = field_mapping.get(InputFieldName(audio_column))
 
-        needs_audio_generation = True
-        if audio_value_from_csv:
-            if audio_value_from_csv.startswith("[sound:") and audio_value_from_csv.endswith("]"):
-                assert anki_sound_field is not None
-                fields[anki_sound_field] = audio_value_from_csv
-                needs_audio_generation = False
-                audio_config = None
-                if verbose:
-                    console.print(f"[blue]Using existing audio field value: {audio_value_from_csv}[/blue]")
-            else:
-                base_dir = pathlib.Path(file_path).parent
-                potential_path = base_dir / audio_value_from_csv
-                media_path = base_dir / "media" / audio_value_from_csv
-                actual_path = None
-                if potential_path.exists():
-                    actual_path = potential_path
-                elif media_path.exists():
-                    actual_path = media_path
-
-                if actual_path:
-                    needs_audio_generation = False
-                    assert anki_sound_field is not None
-                    audio_config = create_audio_config(str(actual_path), field_names, [anki_sound_field])
-                    fields[anki_sound_field] = ""
+                if audio_value.startswith("[sound:") and audio_value.endswith("]"):
+                    # Already in Anki sound format, keep it as is
                     if verbose:
-                        console.print(f"[blue]Attaching audio file: {actual_path}[/blue]")
+                        console.print(f"[blue]Using existing audio field value: {audio_value}[/blue]")
                 else:
-                    console.print(
-                        f"[yellow]Warning: Audio path '{audio_value_from_csv}' not found for row {row_num}. "
-                        "Will attempt generation if possible.[/yellow]"
-                    )
-                    needs_audio_generation = True
-                    assert anki_sound_field is not None
-                    fields[anki_sound_field] = ""
+                    # Check if it's a file path
+                    base_dir = pathlib.Path(file_path).parent
+                    potential_path = base_dir / audio_value
+                    media_path = base_dir / "media" / audio_value
 
-        # Initialize hanzi_field to avoid possibly unbound error
-        hanzi_field = None
-        for field_name in field_names:
-            if field_name.lower() in ("hanzi", "chinese", "characters"):
-                hanzi_field = field_name
-                break
+                    actual_path = None
+                    if potential_path.exists():
+                        actual_path = potential_path
+                    elif media_path.exists():
+                        actual_path = media_path
 
-        # --- Handle Chinese-specific logic (Translation/Pinyin/Audio Generation) ---
-        if is_chinese:
-            hanzi_text = fields.get(hanzi_field or "", "") if hanzi_field else ""
-
-            needs_translation = bool(hanzi_field and not fields.get(hanzi_field))
-            needs_pinyin = False
-            pinyin_field = None
-            for field_name in field_names:
-                if field_name.lower() in ("pinyin", "pronunciation"):
-                    pinyin_field = field_name
-                    needs_pinyin = bool(pinyin_field and not fields.get(pinyin_field))
-                    break
-
-            if (needs_translation or needs_pinyin) and hanzi_text:
-                console.print(f"[blue]Getting pronunciation and translation for:[/blue] {hanzi_text}")
-                translation_result = translation_service.translate(hanzi_text, style=params.style)
-                if needs_pinyin and pinyin_field:
-                    fields[pinyin_field] = translation_result.pinyin
-                if needs_translation and hanzi_field:
-                    fields[hanzi_field] = translation_result.english
-
-            if hanzi_field and not fields.get(hanzi_field, "").strip():
-                console.print(
-                    f"[yellow]Warning: Hanzi field '{hanzi_field}' is empty for row {row_num}. "
-                    "Will attempt generation if possible.[/yellow]"
-                )
-
-        # Generate audio if needed and possible
-        if needs_audio_generation and anki_sound_field and audio_service:
-            hanzi_text = fields.get(hanzi_field or "", "") if is_chinese and hanzi_field else ""
-            console.print(f"[bold blue]Generating audio for:[/bold blue] {hanzi_text}")
-
-            # Generate audio file
-            if not dry_run:
-                generated_audio_path = audio_service.generate_audio_file(hanzi_text)
-                if generated_audio_path:
-                    audio_gen_fields: list[str] = [anki_sound_field]
-                    audio_config = create_audio_config(generated_audio_path, field_names, audio_gen_fields)
-                    fields[anki_sound_field] = ""
-            else:
-                # In dry run mode, just simulate audio generation
-                dry_run_fields: list[str] = [anki_sound_field]
-                audio_config = AudioConfig(
-                    filename=f"[Would generate audio for '{hanzi_text}']",
-                    path="[dry-run-placeholder]",
-                    fields=dry_run_fields,
-                )
-                fields[anki_sound_field] = ""
-
-        # --- End Chinese-specific logic ---
-        # Final check before adding/printing
-        required_field = get_required_field(anki_client, selected_note_type)
-        if required_field and not fields.get(required_field, "").strip():
-            console.print(
-                f"[yellow]Warning: Required field '{required_field}' is empty for row {row_num}. "
-                "Skipping note.[/yellow]"
-            )
-            error_count += 1
-            continue
-
-        # Handle fields that might have non-string values - convert to strings
-        clean_fields: dict[str, str] = {}
-        for field_name, value in fields.items():
-            # Use explicit type annotation to help the type checker
-            field_value: Any = value
-            # Convert any value to string, handling None as empty string
-            if field_value is None:
-                clean_fields[field_name] = ""
-            else:
-                clean_fields[field_name] = str(field_value)
-        # Replace the original fields dict with the clean one
-        fields = clean_fields
+                    if actual_path and audio_field:
+                        # Create audio config for this file
+                        audio_config = create_audio_config(str(actual_path), field_names, [str(audio_field)])
+                        clean_row[audio_column] = ""
+                        if verbose:
+                            console.print(f"[blue]Attaching audio file: {actual_path}[/blue]")
+                    else:
+                        console.print(
+                            f"[yellow]Warning: Audio path '{audio_value}' not found for row {row_num}.[/yellow]"
+                        )
+                break  # Only handle the first audio column for now
 
         # Show preview in dry run mode
+        mapped_fields = {
+            str(model_field): clean_row[str(input_field)]
+            for input_field, model_field in field_mapping.items()
+            if str(input_field) in clean_row
+        }
         if dry_run:
-            console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{deck_name}'")
+            console.print(f"[bold yellow]DRY RUN:[/bold yellow] Would add note to deck '{settings.deck_name}'")
             console.print(f"[bold yellow]Note type:[/bold yellow] {selected_note_type.name}")
-            console.print(f"[bold yellow]Fields:[/bold yellow] {fields}")
+            console.print(f"[bold yellow]Fields:[/bold yellow] {mapped_fields}")
             if audio_config and "filename" in audio_config:
                 console.print(f"[bold yellow]Audio:[/bold yellow] {audio_config['filename']}")
-            elif anki_sound_field and fields.get(anki_sound_field, "").startswith("[sound:"):
-                console.print(f"[bold yellow]Audio:[/bold yellow] Using field value {fields[anki_sound_field]}")
             if note_tags:
                 console.print(f"[bold yellow]Tags:[/bold yellow] {', '.join(note_tags)}")
             else:
@@ -410,51 +306,35 @@ def process_tabular_file(
             success_count += 1  # Count as success in dry run if it reaches here
             continue
 
-        # Create a Sentence object
-        text = fields.get(source_field or field_names[0], "")
-        translation = fields.get(target_field or field_names[1] if len(field_names) > 1 else "", "")
-        pronunciation = fields.get(pronunciation_field or field_names[2] if len(field_names) > 2 else "", "")
+        # Get the model
+        model = settings.anki_client.get_model_by_name(selected_note_type.name)
 
-        # Determine source and target languages
-        source_lang = source_lang or "en"
-        target_lang = get_target_language(source_lang, target_lang)
-
-        # Create the sentence object
-        sentence = create_sentence(
-            text=text,
-            translation=translation,
-            pronunciation=pronunciation or None,
-            audio_path=audio_path,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            pronunciation_script="Pinyin" if target_lang == "zh" and pronunciation else None,
-        )
-
-        # Get the Deck object
-        deck = next((d for d in anki_client.get_decks() if d.name == deck_name), None)
-        if not deck:
-            deck = anki_client.create_deck(deck_name)
-
-        # Get the Model object
-        model = anki_client.get_model_by_name(selected_note_type.name)
-
-        # Add the sentence using the new function
+        # Add the note using the new function that handles field mapping
         try:
-            note = add_sentence(
-                sentence=sentence, deck=deck, model=model, anki_client=anki_client, tags=note_tags, verbose=verbose
+            note = add_note_from_fields(
+                anki_client=settings.anki_client,
+                deck_name=settings.deck_name,
+                model=model,
+                input_fields=clean_row,
+                tags=note_tags,
+                audio_config=audio_config,
+                verbose=verbose,
+                field_mapping=field_mapping,
             )
+
             if note:
                 console.print(f"[bold green]✓ Added note with ID:[/bold green] {note.id}")
                 success_count += 1
             else:
+                console.print("[bold red]Failed to add note[/bold red]")
                 error_count += 1
         except Add2ankiError as e:
             console.print(f"[bold red]Error adding note:[/bold red] {e}")
             error_count += 1
 
     # Update the last used deck and note type in config
-    config.deck_name = deck_name
-    if is_chinese and config.note_type != selected_note_type.name:
+    config.deck_name = settings.deck_name
+    if config.note_type != selected_note_type.name:
         config.note_type = selected_note_type.name
     if not dry_run:
         save_config(config)
@@ -467,7 +347,7 @@ def process_tabular_file(
         )
         if error_count > 0:
             console.print(
-                "[bold yellow]{error_count} rows encountered issues during processing "
+                f"[bold yellow]{error_count} rows encountered issues during processing "
                 "(e.g., missing required field).[/bold yellow]"
             )
     else:

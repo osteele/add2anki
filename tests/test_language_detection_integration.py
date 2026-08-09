@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from add2anki.anki_client import Model, Note
 from add2anki.cli import Settings, main, process_sentence
-from add2anki.language_detection import Language, LanguageState
+from add2anki.language_detection import LanguageCode, LanguageState
 
 # Define a callback type for type checking
 TranslationCallback = Callable[[str, str, str], None]
@@ -43,7 +43,9 @@ def create_mock_translation_service() -> MagicMock:
     """Create a mock TranslationService that returns appropriate results based on language."""
     mock_translation_service = MagicMock()
 
-    def translate_based_on_input(text: str, style: str = "conversational") -> MockTranslationResult:
+    def translate_based_on_input(
+        text: str, style: str = "conversational", *, source_lang: str = "en", target_lang: str = "zh"
+    ) -> MockTranslationResult:
         """Return different translation results based on input text language."""
         # Simple language detection logic for mock
         if any(c for c in text if ord(c) > 0x4E00):  # Chinese character range
@@ -242,18 +244,7 @@ def test_cli_batch_processing_mixed_languages(
             patch("add2anki.cli.AnkiClient", return_value=create_mock_anki_client()),
             patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
             patch("add2anki.cli.create_audio_service", return_value=create_mock_audio_service()),
-            # Mock add_sentence directly as batch processing calls it internally
-            patch("add2anki.tabular_data.add_sentence") as mock_add_sentence,
-            patch("add2anki.cli.check_note_type_compatibility", return_value=(True, None)),  # Add this mock
-            patch(
-                "add2anki.tabular_data.map_csv_headers_to_anki_fields",
-                return_value={
-                    "text": "text",
-                    "hanzi": "hanzi",
-                    "pinyin": "pinyin",
-                    "english": "english",
-                },
-            ),
+            patch("add2anki.tabular_data.add_note_from_fields", return_value=MagicMock()) as mock_add_note,
             patch("add2anki.tabular_data.save_config"),  # Prevent serialization error
         ):
             # Test batch processing with file input
@@ -264,9 +255,9 @@ def test_cli_batch_processing_mixed_languages(
 
             # Should complete without error
             assert result.exit_code == 0
-            # Check if add_sentence was called multiple times (once per valid row)
+            # Check if a note was added for each row.
             # The first row is header, so 3 valid rows
-            assert mock_add_sentence.call_count == 3
+            assert mock_add_note.call_count == 3
 
 
 def test_process_sentence_with_state_context(
@@ -321,7 +312,7 @@ def test_short_and_mixed_text_edge_cases():
 
         process_sentence(
             "你好世界",  # Chinese text
-            target_lang=Language("zh"),  # Target is Chinese
+            target_lang=LanguageCode("zh"),  # Target is Chinese
             translation_service=mock_translation_service,
             state=None,
         )
@@ -336,7 +327,7 @@ def test_short_and_mixed_text_edge_cases():
 
         process_sentence(
             "Hello world",  # English text
-            target_lang=Language("zh"),  # Target is Chinese
+            target_lang=LanguageCode("zh"),  # Target is Chinese
             translation_service=mock_translation_service,
             state=None,
         )
@@ -351,7 +342,7 @@ def test_short_and_mixed_text_edge_cases():
 
         process_sentence(
             "こんにちは世界",  # Japanese text
-            target_lang=Language("zh"),  # Target is Chinese
+            target_lang=LanguageCode("zh"),  # Target is Chinese
             translation_service=mock_translation_service,
             state=None,
         )
@@ -387,7 +378,7 @@ def test_ambiguity_based_on_text_length():
             # Process the text
             process_sentence(
                 text,
-                target_lang=Language("zh"),  # Target is Chinese
+                target_lang=LanguageCode("zh"),  # Target is Chinese
                 translation_service=mock_translation_service,
                 state=None,
             )

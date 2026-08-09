@@ -1,145 +1,121 @@
 # Language Detection
 
-add2anki uses [contextual-langdetect](https://github.com/osteele/contextual-langdetect) for intelligent, context-aware language detection. This enables the tool to handle both source->target and target->source translation flows with any supported language pair.
+add2anki uses [contextual-langdetect](https://github.com/osteele/contextual-langdetect) for intelligent, context-aware detection across various input types. Command-line flags take precedence, and automatic inference handles text, tabular, and batch data seamlessly.
 
-## Overview
+## Command-line Overrides
 
-When processing input text (from command line, REPL, or files), add2anki:
+If `--source-lang` and/or `--target-lang` are specified, these languages are enforced for all detection and translation directions. Any conflict between explicit flags and inferred languages (e.g., mismatched table columns) causes an error and exits with a message.
 
-1. Detects the language of each sentence
-2. Decides whether the sentence is in the source or target language:
-   - If the sentence is in the specified source language, it is treated as source text
-   - If the sentence is in the specified target language, it is treated as target text
-3. If the sentence is in the target language:
-   - Uses it as the target text
-   - Translates it to the source language for use as the source text
-4. Otherwise:
-   - Uses the sentence as the source text
-   - Translates it to the target language
+## Automatic Language Inference
 
-## Context-Aware Language Detection
+When no explicit languages are provided, add2anki infers based on input type:
 
-add2anki uses contextual-langdetect for improved language detection reliability, especially for short or ambiguous sentences:
+### Tabular Data Inference
 
-### The Problem with Per-Sentence Detection
+For CSV, TSV, or other table-like data:
+1. Detect one or two languages from column names (e.g., “Chinese”, “ZH”, “Hanzi” → Chinese).
+2. If two language-specific columns are present, map them to source and target languages.
+3. If only one language column is present, treat it as source; infer target via system language.
+4. Use `--source-lang`/`--target-lang` to override column mapping and resolve ambiguities.
+5. If column-based inference conflicts with explicit flags, exit with error.
 
-Traditional language detection analyzes each sentence in isolation, which has limitations:
-- Short phrases may have insufficient linguistic features for reliable detection
-- Some phrases look similar across related languages (e.g., Chinese, Japanese)
-- No benefit from the context of surrounding text
+### Batch Sentence Inference
 
-### Contextual Approach
+For SRT files, plain text lists of sentences, or positional sentence arguments:
+- Pass all sentences to contextual-langdetect’s batch API to infer languages collectively.
+- If flags specify languages, they boost rank in detection probabilities.
+- If `--target-lang` is absent, system language disambiguates among top detected languages.
 
-add2anki addresses these limitations using the contextual-langdetect package:
+## Context-Aware Detection
 
-1. **Document-Level Context Awareness:**
-   - Instead of detecting each sentence independently, the entire document is analyzed together
-   - The context of surrounding sentences is used to improve detection accuracy
-   - Patterns in the document help resolve ambiguous cases
+The contextual-langdetect package analyzes documents holistically to improve accuracy for short or ambiguous sentences. It leverages:
+- Document-level models
+- History of prior detections in REPL mode
+- Expected-language hints when provided
 
-2. **Handling Short or Ambiguous Sentences:**
-   - Very short sentences (less than 6 characters) are more prone to misidentification
-   - For these cases, the detection system considers:
-     - The primary languages used in the document
-     - Previous language detections in REPL mode
-     - Expected languages when specified
+## System Architecture
 
-This contextual awareness mimics how humans use surrounding text to understand language in context.
+```mermaid
+graph TD
+    A[Input Document] --> B[Sentence Splitter]
+    B --> C[Contextual Detection]
+    C --> D[Language Assignment]
+    D --> E[Translation Processing]
+```
 
 ## Language Detection Process
 
 ### Single Sentence Mode
 
-When processing a single sentence (command line or REPL):
-
-1. If `--source-lang` and/or `--target-lang` are specified:
-   - Uses these as the explicit language directions
-   - Only detects whether the sentence is in source or target language
-   - Uses the specified languages for translation direction
-
-2. Otherwise:
-   - Detects the language using contextual detection
-   - Uses the detected language to determine translation direction
-   - If detection is ambiguous, uses context from previous sentences (in REPL mode)
-   - If detection fails or remains ambiguous, prompts the user for clarification
-   - In REPL mode, builds a language context model for subsequent sentences
+1. **With flags**: If `--source-lang`/`--target-lang` are set, only detect whether each sentence matches source or target.
+2. **Without flags**:
+   - Use contextual detection to determine sentence language.
+   - Assign as source or target accordingly.
+   - In REPL mode, use history for disambiguation.
+   - Prompt user if detection remains ambiguous.
 
 ### Batch Mode
 
-When processing files (text, CSV, TSV, or SRT):
+1. **Tabular inputs**: See Tabular Data Inference above.
+2. **Sentence batches**:
+   - Feed all sentences to contextual-langdetect.
+   - Skip sentences already in target language.
+   - Translate remaining sentences to target.
+   - If detection fails, skip with a warning.
 
-1. The contextual-langdetect package processes all sentences together:
-   - Analyzes document-level language patterns
-   - Considers context when detecting each sentence
-   - Improves accuracy for ambiguous sentences
+## Integration with add2anki
 
-2. After detection:
-   - Sentences already in the target language are skipped
-   - Other sentences are translated to the target language
-   - If detection fails for a sentence, it is skipped with a warning
+```python
+from contextual_langdetect import contextual_detect
 
-## Handling Ambiguity
+# Batch sentences
+sentences = ["Hello", "你好", "Good day", "今天天气很好"]
+detected = contextual_detect(sentences, languages=["zh", "en"])
+# >>> ["en", "zh", "en", "zh"]
 
-add2anki uses several strategies to handle ambiguous language detection:
-
-1. **Context-based disambiguation**:
-   - In REPL mode: Uses previously detected languages as context
-   - In batch mode: Uses full document context via contextual-langdetect
-   - For very short sentences, applies additional scrutiny
-
-2. **User intervention**:
-   - In interactive mode: Prompts the user when ambiguity cannot be resolved
-   - Allows explicit language specification via command-line options
-
-3. **Expected language hints**:
-   - When processing with known language context, provides hints to the detector
-   - Especially useful when working with bilingual content
+# Single sentence with hints
+lang = contextual_detect(["你好"], languages=["zh", "en"])
+# >>> ["zh"]
+```
 
 ## Examples
 
-### Basic Usage
-
 ```bash
-# This will identify the language automatically
+# Automatic language detection on a text file
 add2anki tests/data/test-zh.txt
-```
 
-### Mixed Language Content
-
-```bash
-# Can automatically handle alternating languages
+# Handle mixed-language file
 add2anki --file tests/data/test-mixed.txt
-# (Contains both Chinese and English sentences)
-```
 
-### Ambiguous Text Handling
-
-Short phrases that might be ambiguous:
-
-```bash
-# Context-aware detection helps resolve ambiguity
-add2anki "天气很冷。"  # Short Chinese phrase
-```
-
-### Explicit Language Specification
-
-When you want to override automatic detection:
-
-```bash
-# Force source language to be Chinese
+# Force source and target
 add2anki --source-lang zh --target-lang en tests/data/test-zh.txt
 ```
 
-## Benefits of Contextual Detection
+## Handling Ambiguity
 
-- **Improved accuracy** for short phrases and sentences
-- **Better handling** of mixed-language documents
-- **Reduced need** for explicit language specification
-- **More consistent results** across various content types
-- **Graceful degradation** for challenging cases
+- **Context-based**: REPL history and document context resolve edge cases.
+- **User prompts**: Interactive clarification when needed.
+- **Expected hints**: Flags or table columns guide detection.
+
+## Error Handling
+
+- Explicit vs. inferred conflict → exit error with descriptive message.
+- Detection failure → skip sentence, warn user.
+
+## Benefits
+
+- Improved accuracy for short/ambiguous text and mixed languages.
+- Reduced need for manual flags.
+- Consistent, context-driven results.
+- Graceful fallback to system language when needed.
 
 ## Limitations
 
-- Language detection is still probabilistic and may not be perfect
-- Very short sentences (1-2 words) remain challenging
-- Closely related languages can sometimes be difficult to distinguish
+- Probabilistic: may err on very short phrases.
+- Closely related languages can still be confused.
+
+## Future Improvements
+
+- Enhanced handling of very short sentences.
+- Better UI feedback for uncertain detections.
+- User-preference-driven expected-language hints.

@@ -1,31 +1,17 @@
 """Tests for the tabular_data module."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 
 from add2anki.anki_client import Deck, Model, Note
-from add2anki.cli import Sentence
-from add2anki.exceptions import AudioGenerationError, CSVColumnMappingError
+from add2anki.exceptions import AudioGenerationError, CSVColumnMappingError, FieldMappingError
 from add2anki.tabular_data import (
     find_audio_columns,
-    is_chinese_learning_table,
     process_tabular_file,
     verify_audio_files,
 )
-
-
-def test_is_chinese_learning_table() -> None:
-    """Test the is_chinese_learning_table function."""
-    assert is_chinese_learning_table(["Chinese", "English", "Notes"]) is True
-    assert is_chinese_learning_table(["Mandarin", "Translation"]) is True
-    assert is_chinese_learning_table(["Word", "Hanzi", "Meaning"]) is True
-    assert is_chinese_learning_table(["ID", "chinese_word", "english_meaning"]) is True
-
-    # Negative cases
-    assert is_chinese_learning_table(["French", "English", "Notes"]) is False
-    assert is_chinese_learning_table(["Word", "Translation", "Notes"]) is False
-    assert is_chinese_learning_table(["ID", "Term", "Definition"]) is False
 
 
 def test_find_audio_columns() -> None:
@@ -114,11 +100,6 @@ def test_process_tabular_file_missing_audio() -> None:
     mock_settings.anki_client = MagicMock()
     mock_settings.audio_service = None
 
-    # Mock model
-    mock_model = Model(
-        id=1, name="Test Model", fields=["Word", "Translation", "Audio"], templates=["Card 1"], sort_field_idx=0
-    )
-
     # Mock CSV data
     headers = ["Word", "Translation", "Audio"]
     rows = [{"Word": "Hello", "Translation": "你好", "Audio": "[sound:missing.mp3]"}]
@@ -130,14 +111,6 @@ def test_process_tabular_file_missing_audio() -> None:
         patch("csv.Sniffer"),  # Mock Sniffer as it's still called
         patch("add2anki.tabular_data.console"),
         patch("pathlib.Path.exists", return_value=False),  # Mock pathlib.Path.exists for audio check
-        patch("add2anki.tabular_data.select_note_type", return_value=mock_model),
-        patch("add2anki.tabular_data.get_required_field", return_value="Word"),
-        patch("add2anki.tabular_data.check_note_type_compatibility", return_value=(True, None)),
-        # Ensure map_csv_headers returns a valid mapping so we get past that check
-        patch(
-            "add2anki.tabular_data.map_csv_headers_to_anki_fields",
-            return_value={"Word": "Word", "Translation": "Translation", "Audio": "Audio"},
-        ),
     ):
         # Configure the mock DictReader
         mock_dict_reader.return_value.fieldnames = headers
@@ -149,11 +122,112 @@ def test_process_tabular_file_missing_audio() -> None:
         assert "missing audio files" in str(excinfo.value).lower()
 
 
-def test_sentence_integration_with_tabular_data() -> None:
-    """Test integration of Sentence class with tabular data processing."""
-    # This test verifies that the Sentence class is properly used
-    # in tabular data processing
+def test_process_tabular_file_maps_audio_to_anki_field(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    audio_path = tmp_path / "hello.mp3"
+    csv_path.write_text("English,Chinese,Audio File,Notes\nHello,你好,hello.mp3,greeting\n", encoding="utf-8")
+    audio_path.write_bytes(b"audio")
 
+    model = Model(
+        id=1,
+        name="Chinese",
+        fields=["English", "Chinese", "Sound"],
+        templates=["Card 1"],
+        sort_field_idx=0,
+    )
+    anki_client = MagicMock()
+    anki_client.get_field_names.return_value = model.fields
+    anki_client.get_model_by_name.return_value = model
+    settings = MagicMock(
+        anki_client=anki_client,
+        note_type_name="Chinese",
+        deck_name="Test Deck",
+        tags=["csv"],
+        verbose=False,
+        dry_run=False,
+    )
+    note = MagicMock(spec=Note)
+    note.id = 123
+
+    with (
+        patch("add2anki.tabular_data.select_note_type", return_value=model),
+        patch("add2anki.tabular_data.load_config", return_value=MagicMock()),
+        patch("add2anki.tabular_data.save_config"),
+        patch("add2anki.tabular_data.add_note_from_fields", return_value=note) as mock_add_note,
+    ):
+        process_tabular_file(str(csv_path), settings)
+
+    call = mock_add_note.call_args.kwargs
+    assert call["audio_config"]["fields"] == ["Sound"]
+    assert call["input_fields"]["Audio File"] == ""
+    assert "Notes" not in call["field_mapping"]
+
+
+def test_tabular_dry_run_validates_field_mapping(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    csv_path.write_text("Notes\ngreeting\n", encoding="utf-8")
+    model = Model(id=1, name="Basic", fields=["English"], templates=["Card 1"], sort_field_idx=0)
+    settings = MagicMock(
+        anki_client=MagicMock(),
+        note_type_name="Basic",
+        deck_name="Test Deck",
+        tags=[],
+        verbose=False,
+        dry_run=True,
+    )
+    settings.anki_client.get_field_names.return_value = model.fields
+
+    with (
+        patch("add2anki.tabular_data.select_note_type", return_value=model),
+        patch("add2anki.tabular_data.load_config", return_value=MagicMock()),
+        pytest.raises(FieldMappingError, match="Could not map any headers"),
+    ):
+        process_tabular_file(str(csv_path), settings)
+
+
+def test_add_note_from_fields() -> None:
+    """Test the add_note_from_fields function."""
+    # Create mock objects
+    mock_anki_client = MagicMock()
+    mock_note = MagicMock(spec=Note)
+    mock_note.id = 12345
+    mock_anki_client.add_note.return_value = mock_note
+    mock_anki_client.get_field_names.return_value = ["English", "Chinese"]
+
+    # Create a test model
+    test_model = Model(id=1, name="Test Model", fields=["English", "Chinese"], templates=["Card 1"], sort_field_idx=0)
+
+    # Create test fields
+    input_fields = {"English Column": "Hello", "Chinese Column": "你好"}
+
+    # Create field mapping result
+    field_mapping = {"English Column": "English", "Chinese Column": "Chinese"}
+
+    # Mock find_field_mapping
+    with patch("add2anki.tabular_data.find_field_mapping", return_value=field_mapping):
+        # Call add_note_from_fields
+        from add2anki.tabular_data import add_note_from_fields
+
+        note = add_note_from_fields(
+            anki_client=mock_anki_client,
+            deck_name="Test Deck",
+            model=test_model,
+            input_fields=input_fields,
+            tags=["test"],
+        )
+
+        # Assertions
+        assert note == mock_note
+        mock_anki_client.add_note.assert_called_once()
+        call_args = mock_anki_client.add_note.call_args[1]  # kwargs
+        assert call_args["deck_name"] == "Test Deck"
+        assert call_args["model_name"] == "Test Model"
+        assert call_args["fields"] == {"English": "Hello", "Chinese": "你好"}
+        assert call_args["tags"] == ["test"]
+
+
+def test_tabular_data_processing() -> None:
+    """Test processing tabular data without language inference."""
     # Create mock objects and data
     mock_anki_client = MagicMock()
     mock_note = MagicMock(spec=Note)
@@ -169,58 +243,40 @@ def test_sentence_integration_with_tabular_data() -> None:
     headers = ["English", "Chinese"]
     rows = [{"English": "Hello", "Chinese": "你好"}]
 
-    # Define a mock function for find_matching_field
-    def mock_find_matching_field(field: str, role: str) -> bool:
-        if role == "english" and field == "English":
-            return True
-        return bool(role == "hanzi" and field == "Chinese")
-
     # Use patch to mock the necessary functions
     with (
         patch("builtins.open", mock_open()),  # Still need to mock open
         patch("csv.DictReader") as mock_dict_reader,
         patch("csv.Sniffer"),  # Mock Sniffer as it's still called
         patch("add2anki.tabular_data.console"),
-        patch("add2anki.tabular_data.add_sentence") as mock_add_sentence,
-        patch("add2anki.tabular_data.create_sentence") as mock_create_sentence,
+        patch("add2anki.tabular_data.add_note_from_fields", return_value=mock_note) as mock_add_note,
         patch("add2anki.tabular_data.select_note_type", return_value=mock_model),
-        patch("add2anki.tabular_data.get_required_field", return_value="English"),
-        patch("add2anki.tabular_data.check_note_type_compatibility", return_value=(True, None)),
-        patch(
-            "add2anki.tabular_data.map_csv_headers_to_anki_fields",
-            return_value={"English": "English", "Chinese": "Chinese"},
-        ),
         patch("pathlib.Path.exists", return_value=True),  # Assume audio files exist if checked
-        # Patch find_matching_field using the defined mock function
-        patch("add2anki.config.find_matching_field", side_effect=mock_find_matching_field),
     ):
         # Configure the mock DictReader
         mock_dict_reader.return_value.fieldnames = headers
         mock_dict_reader.return_value.__iter__.return_value = iter(rows)
 
-        # Configure the create_sentence mock
-        mock_sentence = MagicMock(spec=Sentence)
-        mock_create_sentence.return_value = mock_sentence
-
         # Create mock settings
         mock_settings = MagicMock()
         mock_settings.anki_client = mock_anki_client
         mock_settings.deck_name = "Test Deck"
-        mock_settings.source_lang = "en"
-        mock_settings.target_lang = "zh"
+        # These should be ignored in the tabular data path:
+        mock_settings.source_lang = None
+        mock_settings.target_lang = None
         mock_settings.audio_service = None
         mock_settings.dry_run = False
 
         # Process the CSV file
         process_tabular_file("/path/to/file.csv", mock_settings)
 
-        # Verify that create_sentence was called correctly
-        mock_create_sentence.assert_called_once()
-        _call_args, call_kwargs = mock_create_sentence.call_args  # Use kwargs
-        assert call_kwargs["text"] == "Hello"  # Access via keyword
-        assert call_kwargs["translation"] == "你好"  # Access via keyword
-        assert call_kwargs["source_lang"] == "en"  # Access via keyword
-        assert call_kwargs["target_lang"] == "zh"  # Access via keyword
-
-        # Verify that add_sentence was called with the right parameters
-        mock_add_sentence.assert_called_once()
+        # Verify add_note_from_fields was called with the right parameters
+        mock_add_note.assert_called_once()
+        call_args = mock_add_note.call_args[1]  # kwargs
+        assert call_args["anki_client"] == mock_anki_client
+        assert call_args["deck_name"] == "Test Deck"
+        assert call_args["model"] == mock_model
+        assert "input_fields" in call_args
+        # The input fields from the CSV are passed directly
+        # We should check that the row data is passed as input_fields
+        assert "input_fields" in call_args

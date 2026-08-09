@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from add2anki.anki_client import Model, Note
+from add2anki.anki_client import Deck, Model, Note
 from add2anki.cli import (
     Sentence,
     Settings,
@@ -15,10 +15,10 @@ from add2anki.cli import (
     classify_positional_args,
     create_sentence,
     main,
-    map_fields_to_anki,
     process_sentence,
     process_text_file,
 )
+from add2anki.language_detection import LanguageCode
 
 
 @pytest.fixture
@@ -140,7 +140,6 @@ def test_process_sentence(chinese_basic_model: Model) -> None:
         assert args[0].text == "Hello"  # The input text, not the translation
         assert args[0].pronunciation == "nǐ hǎo"  # pinyin
         assert args[0].translation == "你好"  # hanzi as translation
-
         # Reset mocks for next test
         mock_add_sentence.reset_mock()
         mock_translation_service.reset_mock()
@@ -207,6 +206,44 @@ def test_process_sentence(chinese_basic_model: Model) -> None:
         assert args[0].text == "Hello"  # The input text, not the translation
         assert args[0].pronunciation == "nǐ hǎo"  # pinyin
         assert args[0].translation == "你好"  # hanzi as translation
+
+
+def test_process_sentence_chinese_to_english(chinese_basic_model: Model) -> None:
+    translation = MagicMock(hanzi="你好", pinyin="nǐ hǎo", english="Hello")
+    translation_service = MagicMock()
+    translation_service.translate.return_value = translation
+    anki_client = MagicMock()
+    anki_client.get_decks.return_value = [Deck(id=1, name="Test Deck")]
+    anki_client.get_model_by_name.return_value = chinese_basic_model
+    settings = Settings(
+        anki_client=anki_client,
+        translation_service=translation_service,
+        audio_service=None,
+        style="conversational",
+        deck_name="Test Deck",
+        deck=None,
+        note_type_name="Chinese Basic",
+        note_type=chinese_basic_model,
+        dry_run=False,
+        verbose=False,
+        debug=False,
+        launch_anki=False,
+        source_lang=LanguageCode("zh"),
+        target_lang=LanguageCode("en"),
+    )
+
+    with patch("add2anki.cli.add_sentence") as mock_add_sentence, patch("add2anki.cli.console"):
+        process_sentence("你好", settings)
+
+    translation_service.translate.assert_called_once_with(
+        "你好",
+        style="conversational",
+        source_lang=LanguageCode("zh"),
+        target_lang=LanguageCode("en"),
+    )
+    sentence = mock_add_sentence.call_args.args[0]
+    assert sentence.text == "你好"
+    assert sentence.translation == "Hello"
 
 
 def test_note_type_selection(chinese_basic_model: Model) -> None:
@@ -277,7 +314,8 @@ def test_note_type_selection(chinese_basic_model: Model) -> None:
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=MagicMock(note_type="Previous Note Type")),
         patch("add2anki.cli.save_config"),
-        patch("add2anki.cli.add_sentence", return_value=mock_note),
+        patch("add2anki.cli.select_note_type", return_value=chinese_basic_model) as mock_select_note_type,
+        patch("add2anki.cli.add_sentence", return_value=mock_note) as mock_add_sentence,
         patch("add2anki.cli.console"),
     ):
         process_sentence(
@@ -513,6 +551,39 @@ def test_main_with_sentences() -> None:
                 assert args[1].anki_client == mock_anki_client
 
 
+def test_main_parses_tags_and_target_language() -> None:
+    runner = CliRunner()
+    mock_config = MagicMock(deck_name="Previous Deck")
+
+    with (
+        patch("add2anki.cli.check_environment", return_value=(True, "All good")),
+        patch("add2anki.cli.AnkiClient", return_value=MagicMock()),
+        patch("add2anki.cli.load_config", return_value=mock_config),
+        patch("add2anki.cli.TranslationService", return_value=MagicMock()),
+        patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
+        patch("add2anki.cli.process_batch") as mock_process_batch,
+    ):
+        result = runner.invoke(
+            main,
+            ["Hello", "--deck", "Test Deck", "--tags", "csv, import", "-L", "zh", "--no-launch-anki"],
+        )
+
+        assert result.exit_code == 0
+        settings = mock_process_batch.call_args.args[1]
+        assert settings.tags == ["csv", "import"]
+        assert settings.target_lang == LanguageCode("zh")
+
+        mock_process_batch.reset_mock()
+        result = runner.invoke(
+            main,
+            ["Hello", "--deck", "Test Deck", "--tags", "", "--no-launch-anki"],
+        )
+
+        assert result.exit_code == 0
+        settings = mock_process_batch.call_args.args[1]
+        assert settings.tags == []
+
+
 def test_main_with_file() -> None:
     """Test main function with a file input."""
     runner = CliRunner()
@@ -611,95 +682,6 @@ def test_main_with_csv_file() -> None:
 
                 # Verify process_file was called with the right arguments
                 mock_process_file.assert_called_once()
-
-
-def test_map_fields_to_anki_basic_mapping() -> None:
-    """Test basic mapping with standard field types."""
-    field_names = ["Hanzi", "Pinyin", "English", "Sound"]
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    detected = "en"
-    target_lang = "zh"
-    audio_path = "/tmp/audio.mp3"
-
-    fields, audio_field_set = map_fields_to_anki(
-        field_names, sentence, hanzi, pinyin, detected, target_lang, audio_path
-    )
-
-    # Verify correct field mapping
-    assert fields["Hanzi"] == hanzi
-    assert fields["Pinyin"] == pinyin
-    assert fields["English"] == sentence
-    assert fields["Sound"] == "[sound:audio.mp3]"
-    assert audio_field_set is True
-
-
-def test_map_fields_to_anki_mixed_case() -> None:
-    """Test mapping with mixed case field names and variations."""
-    english = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    detected = "en"
-    target_lang = "zh"
-    audio_path = "/tmp/audio.mp3"
-    field_names = ["Chinese", "PRONUNCIATION", "TransLation", "Audio_Field"]
-
-    # Mock get_field_name_synonyms to return a predictable mapping
-    with patch("add2anki.cli.get_field_name_synonyms") as mock_get_synonyms:
-        mock_get_synonyms.return_value = {
-            "hanzi": ["chinese", "character", "hanzi"],
-            "pinyin": ["pronunciation", "pinyin", "reading"],
-            "english": ["english", "translation"],
-            "audio": ["sound", "audio"],
-        }
-
-        fields, audio_field_set = map_fields_to_anki(
-            field_names, english, hanzi, pinyin, detected, target_lang, audio_path
-        )
-
-        # Verify correct field mapping with varied casing
-        assert fields["Chinese"] == hanzi
-        assert fields["PRONUNCIATION"] == pinyin
-        assert fields["TransLation"] == english  # TransLation should map to english field
-        assert fields["Audio_Field"] == "[sound:audio.mp3]"
-        assert audio_field_set is True
-
-
-def test_map_fields_to_anki_no_audio() -> None:
-    """Test mapping when no audio path is provided."""
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    detected = "en"
-    target_lang = "zh"
-    field_names = ["Chinese", "PRONUNCIATION", "TransLation", "Audio_Field"]
-
-    fields, audio_field_set = map_fields_to_anki(field_names, sentence, hanzi, pinyin, detected, target_lang, None)
-
-    # Verify no audio field is set
-    assert "Audio_Field" not in fields
-    assert audio_field_set is False
-
-
-def test_map_fields_to_anki_multiple_audio_fields() -> None:
-    """Test that only the first audio field is set when multiple are present."""
-    sentence = "Hello"
-    hanzi = "你好"
-    pinyin = "nǐ hǎo"
-    detected = "en"
-    target_lang = "zh"
-    audio_path = "/tmp/audio.mp3"
-    field_names = ["Chinese", "Pinyin", "English", "Sound1", "Sound2"]
-
-    fields, audio_field_set = map_fields_to_anki(
-        field_names, sentence, hanzi, pinyin, detected, target_lang, audio_path
-    )
-
-    # Verify only first audio field is set
-    assert fields["Sound1"] == "[sound:audio.mp3]"
-    assert "Sound2" not in fields
-    assert audio_field_set is True
 
 
 def test_classify_positional_args() -> None:
@@ -880,7 +862,7 @@ def test_add_sentence_error_handling(chinese_basic_model: Model) -> None:
     chinese_basic_model.fields = ["Field1", "Field2"]  # Use non-matching field names
     with (
         patch("add2anki.cli.console"),
-        pytest.raises(FieldMappingError, match="Could not map fields for: source text"),
+        pytest.raises(FieldMappingError, match="Could not map any required fields for model 'Chinese Basic'"),
     ):
         add_sentence(sentence, deck, chinese_basic_model, mock_anki_client)
     chinese_basic_model.fields = original_fields  # Restore original fields
@@ -942,7 +924,7 @@ Nice to meet you!"""
             # Call the function
             process_text_file(
                 path=path,
-                params=params,
+                settings=params,
             )
 
             # Verify process_batch was called with the correct arguments
@@ -1006,7 +988,7 @@ def test_process_text_file_empty(chinese_basic_model: Model) -> None:
             # Call the function
             process_text_file(
                 path=path,
-                params=params,
+                settings=params,
             )
 
             # Verify process_batch was not called for empty file
