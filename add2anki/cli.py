@@ -574,10 +574,7 @@ def create_audio_config(
     Returns:
         AudioConfig with standardized structure
     """
-    if specific_fields:
-        fields = specific_fields
-    else:
-        fields = [field for field in field_names if "sound" in field.lower() or "audio" in field.lower()]
+    fields = specific_fields or [field for field in field_names if "sound" in field.lower() or "audio" in field.lower()]
 
     return {
         "path": "" if audio_path is None else audio_path,
