@@ -29,7 +29,12 @@ Changelog = "https://github.com/osteele/add2anki/blob/main/CHANGELOG.md"
 add2anki = "add2anki.cli:main"
 
 [dependency-groups]
-dev = ["ruff>=0.11.2", "pyright>=1.1.397", "pytest>=8.3.5", "pre-commit>=4.2.0"]
+dev = [
+    "ruff>=0.11.2",
+    "pytest>=8.3.5",
+    "pre-commit>=4.2.0",
+    "ty>=0.0.69",
+]
 
 [tool.ruff]
 line-length = 120
@@ -53,11 +58,6 @@ select = [
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
-
-[tool.pyright]
-pythonVersion = "3.11"
-typeCheckingMode = "strict"
-stubPath = "stubs"
 
 [build-system]
 requires = ["hatchling"]

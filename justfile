@@ -47,6 +47,6 @@ run *ARGS:
 test *ARGS:
     uv run --dev pytest {{ARGS}}
 
-# Run type checking with pyright
+# Run type checking with ty
 typecheck:
-    uv run --dev pyright add2anki
+    uv run --dev ty check add2anki

@@ -5,6 +5,7 @@
 [![License](https://img.shields.io/github/license/osteele/add2anki.svg)](https://github.com/osteele/add2anki/blob/main/LICENSE)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![CI](https://github.com/osteele/add2anki/actions/workflows/ci.yml/badge.svg)](https://github.com/osteele/add2anki/actions/workflows/ci.yml)
+[![Changelog](https://img.shields.io/badge/changelog-gray.svg)](./CHANGELOG.md)
 
 A CLI tool to add language learning cards to Anki, with automatic translation and audio generation.
 

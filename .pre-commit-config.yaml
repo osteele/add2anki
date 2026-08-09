@@ -21,7 +21,7 @@ repos:
 
       - id: just-typecheck
         name: Type check
-        description: Run type checking with pyright
+        description: Run type checking with ty
         entry: just typecheck
         language: system
         pass_filenames: false
