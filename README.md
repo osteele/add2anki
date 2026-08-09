@@ -139,7 +139,7 @@ Services:
 ## Related Projects
 
 - [audio2anki](https://github.com/osteele/audio2anki) - Tool to extract foreign language vocabulary from audio transcriptions and add to Anki
-- [contextual-langdetect](https://github.com/osteele/contextual-langdetect) - Context-aware language detection for multilingual text
+- [fast-langdetect](https://github.com/LlmKira/fast-langdetect) - Local language detection for multilingual text
 
 ## License
 

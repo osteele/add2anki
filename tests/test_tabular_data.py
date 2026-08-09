@@ -251,6 +251,8 @@ def test_tabular_data_processing() -> None:
         patch("add2anki.tabular_data.console"),
         patch("add2anki.tabular_data.add_note_from_fields", return_value=mock_note) as mock_add_note,
         patch("add2anki.tabular_data.select_note_type", return_value=mock_model),
+        patch("add2anki.tabular_data.load_config", return_value=MagicMock()),
+        patch("add2anki.tabular_data.save_config"),
         patch("pathlib.Path.exists", return_value=True),  # Assume audio files exist if checked
     ):
         # Configure the mock DictReader

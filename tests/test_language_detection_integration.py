@@ -25,6 +25,11 @@ class MockTranslationResult:
         self.pinyin = pronunciation
 
 
+def detect_test_language(text: str, _hint: LanguageCode | None = None) -> LanguageCode:
+    """Detect the two languages used by the integration-test fixtures."""
+    return LanguageCode("zh") if any("\u4e00" <= character <= "\u9fff" for character in text) else LanguageCode("en")
+
+
 def create_mock_anki_client() -> MagicMock:
     """Create a mock AnkiClient for testing."""
     mock_anki_client = MagicMock()
@@ -105,6 +110,7 @@ def test_settings(chinese_basic_model: Model) -> Settings:
         source_lang=None,
         target_lang=None,
         launch_anki=False,  # Prevent launch polling
+        language_detector=detect_test_language,
     )
 
 
@@ -133,7 +139,7 @@ def test_cli_with_english_sentence(setup_language_detection_environment: None, c
     runner = CliRunner()
 
     with (
-        patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.AnkiClient", return_value=create_mock_anki_client()),
         patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
@@ -155,7 +161,7 @@ def test_cli_with_chinese_sentence(setup_language_detection_environment: None, c
     runner = CliRunner()
 
     with (
-        patch("contextual_langdetect.contextual_detect", return_value=["zh"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("zh")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.AnkiClient", return_value=create_mock_anki_client()),
         patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
@@ -180,7 +186,7 @@ def test_cli_with_explicit_source_language(
 
     with (
         # Even with explicit source language, detection might be called internally by process_sentence, keep mock
-        patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.AnkiClient", return_value=create_mock_anki_client()),
         patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
@@ -203,8 +209,7 @@ def test_cli_with_ambiguous_detection(setup_language_detection_environment: None
     runner = CliRunner()
 
     with (
-        # Mock language detection to return multiple possibilities
-        patch("contextual_langdetect.contextual_detect", return_value=["en", "fr", "de"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.AnkiClient", return_value=create_mock_anki_client()),
         patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
@@ -245,6 +250,7 @@ def test_cli_batch_processing_mixed_languages(
             patch("add2anki.cli.TranslationService", return_value=create_mock_translation_service()),
             patch("add2anki.cli.create_audio_service", return_value=create_mock_audio_service()),
             patch("add2anki.tabular_data.add_note_from_fields", return_value=MagicMock()) as mock_add_note,
+            patch("add2anki.tabular_data.load_config", return_value=MagicMock()),
             patch("add2anki.tabular_data.save_config"),  # Prevent serialization error
         ):
             # Test batch processing with file input
@@ -294,97 +300,6 @@ def test_process_sentence_with_state_context(
             test_settings,
             state=state,
         )
-
-
-def test_short_and_mixed_text_edge_cases():
-    """Test edge cases like very short text and mixed scripts."""
-    # Local import to avoid naming conflicts
-    from add2anki.language_detection import process_sentence
-
-    # This test verifies that Chinese sentences are not translated when target is Chinese,
-    # and that other languages are translated properly
-
-    # Test with Chinese as target language
-    with patch("contextual_langdetect.contextual_detect") as mock_detect:
-        # Test with Chinese text, target Chinese (should skip translation)
-        mock_detect.return_value = ["zh"]  # Chinese
-        mock_translation_service = MagicMock()
-
-        process_sentence(
-            "你好世界",  # Chinese text
-            target_lang=LanguageCode("zh"),  # Target is Chinese
-            translation_service=mock_translation_service,
-            state=None,
-        )
-
-        # Should not translate when source and target are the same
-        mock_translation_service.translate.assert_not_called()
-
-    # Test with English as source, Chinese as target (should translate)
-    with patch("contextual_langdetect.contextual_detect") as mock_detect:
-        mock_detect.return_value = ["en"]  # English
-        mock_translation_service = MagicMock()
-
-        process_sentence(
-            "Hello world",  # English text
-            target_lang=LanguageCode("zh"),  # Target is Chinese
-            translation_service=mock_translation_service,
-            state=None,
-        )
-
-        # Should translate since languages differ
-        mock_translation_service.translate.assert_called_once()
-
-    # Test with Japanese as source, Chinese as target (should translate)
-    with patch("contextual_langdetect.contextual_detect") as mock_detect:
-        mock_detect.return_value = ["ja"]  # Japanese
-        mock_translation_service = MagicMock()
-
-        process_sentence(
-            "こんにちは世界",  # Japanese text
-            target_lang=LanguageCode("zh"),  # Target is Chinese
-            translation_service=mock_translation_service,
-            state=None,
-        )
-
-        # Should translate since languages differ
-        mock_translation_service.translate.assert_called_once()
-
-
-def test_ambiguity_based_on_text_length():
-    """Test that short texts are treated as potentially ambiguous."""
-    # Local import to avoid naming conflicts
-    from add2anki.language_detection import process_sentence
-
-    # Use different text lengths to test ambiguity detection
-    test_cases = [
-        "a",  # Single character - ambiguous
-        "ab",  # 2 characters - ambiguous
-        "abc",  # 3 characters - ambiguous
-        "abcd",  # 4 characters - ambiguous
-        "abcde",  # 5 characters - ambiguous
-        "abcdef",  # 6 characters - not ambiguous
-        "Hello world",  # Long text - not ambiguous
-    ]
-
-    for text in test_cases:
-        # Reset mock for each test case to start fresh
-        mock_translation_service = MagicMock()
-
-        # Mock contextual_detect to return English
-        with patch("contextual_langdetect.contextual_detect") as mock_detect:
-            mock_detect.return_value = ["en"]
-
-            # Process the text
-            process_sentence(
-                text,
-                target_lang=LanguageCode("zh"),  # Target is Chinese
-                translation_service=mock_translation_service,
-                state=None,
-            )
-
-            # All cases should attempt translation since source is 'en'
-            mock_translation_service.translate.assert_called_once()
 
 
 def test_integration_with_source_and_target_options():

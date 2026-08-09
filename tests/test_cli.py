@@ -8,6 +8,8 @@ from click.testing import CliRunner
 
 from add2anki.anki_client import Deck, Model, Note
 from add2anki.cli import (
+    ProcessingResult,
+    ProcessingStatus,
     Sentence,
     Settings,
     add_sentence,
@@ -15,9 +17,11 @@ from add2anki.cli import (
     classify_positional_args,
     create_sentence,
     main,
+    process_batch,
     process_sentence,
     process_text_file,
 )
+from add2anki.exceptions import AnkiConnectError, SentenceError
 from add2anki.language_detection import LanguageCode
 
 
@@ -30,6 +34,45 @@ def chinese_basic_model() -> Model:
         fields=["Hanzi", "Pinyin", "English", "Audio"],
         templates=["Card 1"],
         sort_field_idx=0,
+    )
+
+
+def test_process_sentence_skips_empty_input() -> None:
+    settings = MagicMock()
+
+    result = process_sentence("   ", settings)
+
+    assert result == ProcessingResult("   ", ProcessingStatus.SKIPPED)
+    settings.anki_client.assert_not_called()
+
+
+def test_process_sentence_returns_failure_for_anki_error() -> None:
+    settings = MagicMock(debug=False)
+    settings.anki_client.get_decks.side_effect = AnkiConnectError("Anki is unavailable")
+
+    with patch("add2anki.cli.console"):
+        result = process_sentence("Hello", settings)
+
+    assert result == ProcessingResult("Hello", ProcessingStatus.FAILED, "Anki is unavailable")
+
+
+def test_process_batch_reports_failures() -> None:
+    settings = MagicMock(debug=False, verbose=True)
+    results = [
+        ProcessingResult("first", ProcessingStatus.SUCCEEDED),
+        ProcessingResult("second", ProcessingStatus.SKIPPED),
+        ProcessingResult("third", ProcessingStatus.FAILED, "translation failed"),
+    ]
+
+    with (
+        patch("add2anki.cli.process_sentence", side_effect=results),
+        patch("add2anki.cli.console") as mock_console,
+        pytest.raises(SentenceError, match="Failed to process 1 of 3 sentences"),
+    ):
+        process_batch(["first", "second", "third"], settings)
+
+    mock_console.print.assert_any_call(
+        "[bold green]1 succeeded[/bold green], [yellow]1 skipped[/yellow], [red]1 failed[/red]"
     )
 
 
@@ -104,12 +147,12 @@ def test_process_sentence(chinese_basic_model: Model) -> None:
                 )
             ],
         ),
-        patch("contextual_langdetect.contextual_detect") as mock_detect,
+        patch("add2anki.cli.detect_language") as mock_detect,
         patch("add2anki.cli.add_sentence", return_value=mock_note) as mock_add_sentence,
         patch("add2anki.cli.console"),
     ):
         # Configure the mock to return the expected language
-        mock_detect.return_value = ["en"]
+        mock_detect.return_value = LanguageCode("en")
 
         # Create a Settings object
         params = Settings(
@@ -310,7 +353,7 @@ def test_note_type_selection(chinese_basic_model: Model) -> None:
     with (
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
-        patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=MagicMock(note_type="Previous Note Type")),
         patch("add2anki.cli.save_config"),
@@ -353,7 +396,7 @@ def test_note_type_selection(chinese_basic_model: Model) -> None:
     with (
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
-        patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=mock_config),
         patch("add2anki.cli.save_config"),
@@ -398,7 +441,7 @@ def test_note_type_selection(chinese_basic_model: Model) -> None:
     with (
         patch("add2anki.cli.TranslationService", return_value=mock_translation_service),
         patch("add2anki.cli.create_audio_service", return_value=mock_audio_service),
-        patch("contextual_langdetect.contextual_detect", return_value=["en"]),
+        patch("add2anki.cli.detect_language", return_value=LanguageCode("en")),
         patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
         patch("add2anki.cli.load_config", return_value=MagicMock(note_type=None)),
         patch("add2anki.cli.save_config"),
@@ -507,10 +550,10 @@ def test_main_with_sentences() -> None:
             patch("add2anki.cli.process_batch", return_value=None) as mock_process_batch,
             patch("add2anki.cli.TranslationService", return_value=MagicMock()),
             patch("add2anki.cli.create_audio_service", return_value=MagicMock()),
-            patch("contextual_langdetect.contextual_detect") as mock_detect,
+            patch("add2anki.cli.detect_language") as mock_detect,
         ):
             # Mock language detection to return English
-            mock_detect.return_value = ["en"]
+            mock_detect.return_value = LanguageCode("en")
             result = runner.invoke(main, ["Hello", "world", "--deck", "Smalltalk", "--no-launch-anki"])
 
             # Verify process_batch is called with the correct arguments
@@ -532,10 +575,10 @@ def test_main_with_sentences() -> None:
             with (
                 patch("add2anki.cli.load_config", return_value=mock_config),
                 patch("add2anki.cli.find_suitable_note_types", return_value=[(chinese_basic_model, {})]),
-                patch("contextual_langdetect.contextual_detect") as mock_detect,
+                patch("add2anki.cli.detect_language") as mock_detect,
             ):
                 # Mock language detection to return English
-                mock_detect.return_value = ["en"]
+                mock_detect.return_value = LanguageCode("en")
                 result = runner.invoke(main, ["Hello", "world", "--deck", "default", "--no-launch-anki"])
                 assert result.exit_code == 0
 

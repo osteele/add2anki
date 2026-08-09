@@ -7,6 +7,7 @@ import pytest
 from add2anki.anki_client import Model
 from add2anki.cli import Settings, process_srt_file
 from add2anki.exceptions import LanguageDetectionError, SRTParsingError
+from add2anki.language_detection import LanguageCode
 from add2anki.srt import SrtEntry, filter_srt_entries, is_mandarin, parse_srt_file
 
 
@@ -136,7 +137,7 @@ def test_srt_language_detection_error(test_settings: Settings, chinese_basic_mod
 
     with (
         patch("add2anki.cli.parse_srt_file", return_value=srt_content),
-        patch("add2anki.language_detection.contextual_detect", return_value=["ja"]),
+        patch("add2anki.language_detection.detect_languages", return_value=[LanguageCode("ja")]),
         patch("add2anki.cli.select_note_type", return_value=chinese_basic_model),
         pytest.raises(LanguageDetectionError),
     ):

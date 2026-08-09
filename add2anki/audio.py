@@ -1,8 +1,10 @@
 """Audio generation services for text-to-speech."""
 
 import abc
+import hashlib
 import os
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -14,6 +16,50 @@ from add2anki.exceptions import AudioGenerationError, ConfigurationError
 
 # Create an alias for the tests to mock
 ElevenLabs = elevenlabs.client.ElevenLabs
+
+AUDIO_CACHE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_NETWORK_TIMEOUT_SECONDS = 15.0
+
+
+def _audio_cache_path(provider: str, text: str, variant: str = "") -> Path:
+    """Return a collision-resistant cache path scoped to provider settings."""
+    cache_dir = Path(tempfile.gettempdir()) / "add2anki" / "audio"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _prune_audio_cache(cache_dir)
+    cache_key = hashlib.sha256(f"{provider}\0{variant}\0{text}".encode()).hexdigest()
+    return cache_dir / f"{cache_key}.mp3"
+
+
+def _prune_audio_cache(cache_dir: Path, max_age_seconds: int = AUDIO_CACHE_MAX_AGE_SECONDS) -> None:
+    """Remove old regular audio files without traversing or following links."""
+    cutoff = time.time() - max_age_seconds
+    for cache_file in cache_dir.glob("*.mp3"):
+        try:
+            if cache_file.is_symlink() or not cache_file.is_file():
+                continue
+            if cache_file.stat().st_mtime < cutoff:
+                cache_file.unlink()
+        except FileNotFoundError:
+            continue
+
+
+def _cached_audio_exists(path: Path) -> bool:
+    return path.exists() and path.is_file() and not path.is_symlink()
+
+
+def _write_audio_file(path: Path, audio: bytes) -> None:
+    """Atomically write audio bytes beside their final cache path."""
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(audio)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path.exists() and not temporary_path.is_symlink():
+            temporary_path.unlink()
 
 
 class AudioGenerationService(abc.ABC):
@@ -41,9 +87,9 @@ class GoogleTranslateAudioService(AudioGenerationService):
     This service uses the free Google Translate TTS API and doesn't require authentication.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout: float = DEFAULT_NETWORK_TIMEOUT_SECONDS) -> None:
         """Initialize the Google Translate audio service."""
-        pass
+        self.timeout = timeout
 
     def generate_audio_file(self, text: str) -> str:
         """Generate audio for the given text using Google Translate's TTS API.
@@ -82,14 +128,17 @@ class GoogleTranslateAudioService(AudioGenerationService):
         # Create the request
         request = urllib.request.Request(url, headers=headers)
 
-        # Save to a temporary file
-        temp_dir = Path(tempfile.gettempdir()) / "add2anki"
-        temp_dir.mkdir(exist_ok=True)
-        audio_file_path = temp_dir / f"add2anki_{abs(hash(text))}.mp3"
+        audio_file_path = _audio_cache_path("google-translate", text, "zh-CN:1.0")
+        if _cached_audio_exists(audio_file_path):
+            return str(audio_file_path)
 
-        # Download the audio file
-        with urllib.request.urlopen(request) as response, open(audio_file_path, "wb") as file:
-            file.write(response.read())
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                _write_audio_file(audio_file_path, response.read())
+        except (OSError, TimeoutError) as error:
+            raise AudioGenerationError(
+                f"Google Translate audio request failed: {error}", text, "google-translate"
+            ) from error
 
         return str(audio_file_path)
 
@@ -97,11 +146,16 @@ class GoogleTranslateAudioService(AudioGenerationService):
 class ElevenLabsAudioService(AudioGenerationService):
     """Service for generating audio using ElevenLabs API."""
 
-    def __init__(self, eleven_labs_api_key: str | None = None) -> None:
+    def __init__(
+        self,
+        eleven_labs_api_key: str | None = None,
+        timeout: float = DEFAULT_NETWORK_TIMEOUT_SECONDS,
+    ) -> None:
         """Initialize the ElevenLabs audio service.
 
         Args:
             eleven_labs_api_key: ElevenLabs API key. If None, will try to get from environment.
+            timeout: Maximum seconds to wait for ElevenLabs API requests.
 
         Raises:
             ConfigurationError: If no API key is provided or found in environment.
@@ -114,7 +168,7 @@ class ElevenLabsAudioService(AudioGenerationService):
                 "Either pass it as a parameter or set the ELEVENLABS_API_KEY environment variable."
             )
         # Initialize the ElevenLabs client
-        self.eleven_labs_client = elevenlabs.client.ElevenLabs(api_key=self.eleven_labs_api_key)
+        self.eleven_labs_client = elevenlabs.client.ElevenLabs(api_key=self.eleven_labs_api_key, timeout=timeout)
 
     def get_mandarin_chinese_voice(self) -> str:
         """Get a voice that supports Mandarin Chinese.
@@ -182,16 +236,14 @@ class ElevenLabsAudioService(AudioGenerationService):
                 output_format="mp3_44100_128",
             )
 
-            # Save to a temporary file
-            temp_dir = Path(tempfile.gettempdir()) / "add2anki"
-            temp_dir.mkdir(exist_ok=True)
-            audio_file_path = temp_dir / f"add2anki_{abs(hash(text))}.mp3"
+            audio_file_path = _audio_cache_path("elevenlabs", text, f"{voice_id}:eleven_multilingual_v2:mp3_44100_128")
+            if _cached_audio_exists(audio_file_path):
+                return str(audio_file_path)
 
             # Convert iterator to bytes if needed
             audio_bytes = b"".join(audio) if hasattr(audio, "__iter__") and not isinstance(audio, bytes) else audio
 
-            with open(audio_file_path, "wb") as file:
-                file.write(audio_bytes)
+            _write_audio_file(audio_file_path, audio_bytes)
 
             return str(audio_file_path)
 

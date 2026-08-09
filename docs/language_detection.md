@@ -1,6 +1,6 @@
 # Language Detection
 
-add2anki uses [contextual-langdetect](https://github.com/osteele/contextual-langdetect) for intelligent, context-aware detection across various input types. Command-line flags take precedence, and automatic inference handles text, tabular, and batch data seamlessly.
+add2anki uses a project-owned adapter around [fast-langdetect](https://github.com/LlmKira/fast-langdetect). The adapter keeps detection local, supports document-level hints, and gives tests a deterministic injection point. Command-line flags take precedence, and automatic inference handles text, tabular, and batch data.
 
 ## Command-line Overrides
 
@@ -22,13 +22,13 @@ For CSV, TSV, or other table-like data:
 ### Batch Sentence Inference
 
 For SRT files, plain text lists of sentences, or positional sentence arguments:
-- Pass all sentences to contextual-langdetect’s batch API to infer languages collectively.
+- Detect all sentences together so confident results can guide ambiguous ones.
 - If flags specify languages, they boost rank in detection probabilities.
 - If `--target-lang` is absent, system language disambiguates among top detected languages.
 
 ## Context-Aware Detection
 
-The contextual-langdetect package analyzes documents holistically to improve accuracy for short or ambiguous sentences. It leverages:
+The adapter analyzes documents together to improve accuracy for short or ambiguous sentences. It uses:
 - Document-level models
 - History of prior detections in REPL mode
 - Expected-language hints when provided
@@ -38,7 +38,7 @@ The contextual-langdetect package analyzes documents holistically to improve acc
 ```mermaid
 graph TD
     A[Input Document] --> B[Sentence Splitter]
-    B --> C[Contextual Detection]
+    B --> C[Document-Aware Detection]
     C --> D[Language Assignment]
     D --> E[Translation Processing]
 ```
@@ -49,7 +49,7 @@ graph TD
 
 1. **With flags**: If `--source-lang`/`--target-lang` are set, only detect whether each sentence matches source or target.
 2. **Without flags**:
-   - Use contextual detection to determine sentence language.
+   - Use document-aware detection to determine sentence language.
    - Assign as source or target accordingly.
    - In REPL mode, use history for disambiguation.
    - Prompt user if detection remains ambiguous.
@@ -58,24 +58,24 @@ graph TD
 
 1. **Tabular inputs**: See Tabular Data Inference above.
 2. **Sentence batches**:
-   - Feed all sentences to contextual-langdetect.
+   - Feed all sentences to the shared detection adapter.
    - Skip sentences already in target language.
    - Translate remaining sentences to target.
-   - If detection fails, skip with a warning.
+   - If detection fails, record the sentence as failed and continue the batch.
 
 ## Integration with add2anki
 
 ```python
-from contextual_langdetect import contextual_detect
+from add2anki.language_detection import LanguageCode, detect_language, detect_languages
 
 # Batch sentences
 sentences = ["Hello", "你好", "Good day", "今天天气很好"]
-detected = contextual_detect(sentences, languages=["zh", "en"])
+detected = detect_languages(sentences, [LanguageCode("zh"), LanguageCode("en")])
 # >>> ["en", "zh", "en", "zh"]
 
 # Single sentence with hints
-lang = contextual_detect(["你好"], languages=["zh", "en"])
-# >>> ["zh"]
+lang = detect_language("你好", LanguageCode("zh"))
+# >>> "zh"
 ```
 
 ## Examples
@@ -100,7 +100,7 @@ add2anki --source-lang zh --target-lang en tests/data/test-zh.txt
 ## Error Handling
 
 - Explicit vs. inferred conflict → exit error with descriptive message.
-- Detection failure → skip sentence, warn user.
+- Detection failure → report the sentence, finish the batch, and exit with a failure status.
 
 ## Benefits
 

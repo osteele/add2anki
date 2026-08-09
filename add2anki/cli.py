@@ -3,12 +3,12 @@
 import importlib.metadata
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal, TypedDict, cast
 
 import click
-from contextual_langdetect import contextual_detect
 from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 from rich.table import Table
@@ -34,7 +34,7 @@ from add2anki.exceptions import (
     SRTParsingError,
 )
 from add2anki.field_mapping import InputFieldName, find_field_mapping
-from add2anki.language_detection import LanguageCode, LanguageState, infer_languages
+from add2anki.language_detection import LanguageCode, LanguageState, detect_language, infer_languages
 from add2anki.srt import filter_srt_entries, parse_srt_file
 from add2anki.translation import StyleType, TranslationService
 
@@ -55,6 +55,44 @@ class Sentence:
     pronunciation: str | None = None
     audio: str | None = None
     pronunciation_script: Literal["Pinyin", "Hiragana", None] = None
+
+
+class ProcessingStatus(StrEnum):
+    """Outcome of processing one input sentence."""
+
+    SUCCEEDED = "succeeded"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ProcessingResult:
+    """Structured result for one sentence-processing attempt."""
+
+    sentence: str
+    status: ProcessingStatus
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ProcessingSummary:
+    """Aggregate result for a batch of sentences."""
+
+    succeeded: int
+    skipped: int
+    failed: int
+
+
+LanguageDetector = Callable[[str, LanguageCode | None], LanguageCode]
+
+
+def _processing_failure(sentence: str, settings: "Settings", error: Add2ankiError) -> ProcessingResult:
+    console.print(f"[bold red]Error:[/bold red] {error}")
+    if settings.debug:
+        import traceback
+
+        console.print("[dim]" + traceback.format_exc() + "[/dim]")
+    return ProcessingResult(sentence, ProcessingStatus.FAILED, str(error))
 
 
 # Special field name mappings
@@ -88,6 +126,7 @@ class Settings:
     tags: list[str] | None = None
     source_lang: LanguageCode | None = None
     target_lang: LanguageCode | None = None
+    language_detector: LanguageDetector | None = None
 
     def __post_init__(self) -> None:
         # Convert tags from None or string to list[str]
@@ -871,33 +910,11 @@ def select_note_type(anki_client: AnkiClient, note_type_name: str | None = None,
     return selected_model
 
 
-def detect_language(text: str, hint: str | None = None) -> str:
-    """Detect the language of a text.
-
-    Args:
-        text: The text to detect the language of
-        hint: Optional language hint to improve detection
-
-    Returns:
-        The detected language code
-
-    Raises:
-        LanguageDetectionError: If the language could not be detected
-    """
-    try:
-        languages = contextual_detect([text])
-        if languages and languages[0]:
-            return languages[0]
-        raise LanguageDetectionError("Could not detect language")
-    except Exception as e:
-        raise LanguageDetectionError(f"Error detecting language: {e}") from e
-
-
-def process_sentence(
+def _process_sentence(
     sentence_text: str,
     settings: Settings,
     state: LanguageState | None = None,
-) -> None:
+) -> ProcessingResult:
     """Process a single sentence and add it to Anki.
 
     Args:
@@ -905,6 +922,9 @@ def process_sentence(
         settings: Settings instance containing common parameters.
         state: Optional language state for REPL mode context.
     """
+    if not sentence_text.strip():
+        return ProcessingResult(sentence_text, ProcessingStatus.SKIPPED)
+
     # Unpack parameters for clarity
     anki_client = settings.anki_client
     translation_service = settings.translation_service
@@ -913,11 +933,11 @@ def process_sentence(
     note_type_name = settings.note_type_name
     dry_run = settings.dry_run
     verbose = settings.verbose
-    debug = settings.debug
     source_lang = settings.source_lang
     target_lang = settings.target_lang
     launch_anki = settings.launch_anki
     tags = settings.tags
+    language_detector = settings.language_detector or detect_language
 
     # Get the deck
     deck_name = settings.deck_name
@@ -947,29 +967,27 @@ def process_sentence(
         detected_source_lang = source_lang
         if not detected_source_lang:
             # Use language detection with context if available
-            if state and state.last_source_lang:
-                # Use previous source language as a hint
-                detected_source_lang = detect_language(sentence_text, hint=state.last_source_lang)
-            else:
-                detected_source_lang = detect_language(sentence_text)
+            hint = (state.detected_language or state.last_source_lang) if state else None
+            detected_source_lang = language_detector(sentence_text, hint)
         # Convert to LanguageCode if needed
         try:
             detected_source_lang = LanguageCode.from_string(detected_source_lang)
-        except Exception as err:
-            raise ValueError(f"Invalid source language: {detected_source_lang}") from err
+        except ValueError as err:
+            raise LanguageDetectionError(f"Invalid source language: {detected_source_lang}") from err
 
         # Determine target language
         detected_target_lang = get_target_language(detected_source_lang, target_lang)
         # Convert to LanguageCode if needed
         try:
             detected_target_lang = LanguageCode.from_string(detected_target_lang)
-        except Exception as err:
-            raise ValueError(f"Invalid target language: {detected_target_lang}") from err
+        except ValueError as err:
+            raise LanguageDetectionError(f"Invalid target language: {detected_target_lang}") from err
 
         # Update language state if provided
         if state:
             state.last_source_lang = detected_source_lang
             state.last_target_lang = detected_target_lang
+            state.record_language(detected_source_lang)
 
         if (detected_source_lang, detected_target_lang) not in {("en", "zh"), ("zh", "en")}:
             raise LanguageDetectionError(
@@ -1008,13 +1026,10 @@ def process_sentence(
 
         # Add the sentence to Anki
         add_sentence(sentence, deck, model, anki_client, tags, dry_run, verbose)
+        result = ProcessingResult(sentence_text, ProcessingStatus.SUCCEEDED)
 
     except Add2ankiError as e:
-        console.print(f"[bold red]Error:[/bold red] {e}")
-        if debug:
-            import traceback
-
-            console.print("[dim]" + traceback.format_exc() + "[/dim]")
+        result = _processing_failure(sentence_text, settings, e)
 
     # Launch Anki if requested and not already running
     if launch_anki:
@@ -1032,11 +1047,25 @@ def process_sentence(
         except Exception as e:
             console.print(f"[bold yellow]Warning:[/bold yellow] Could not launch Anki: {e}")
 
+    return result
+
+
+def process_sentence(
+    sentence_text: str,
+    settings: Settings,
+    state: LanguageState | None = None,
+) -> ProcessingResult:
+    """Process one sentence and return a result for every expected application failure."""
+    try:
+        return _process_sentence(sentence_text, settings, state)
+    except Add2ankiError as error:
+        return _processing_failure(sentence_text, settings, error)
+
 
 def process_batch(
     sentences: Sequence[str],
     settings: Settings,
-) -> None:
+) -> ProcessingSummary:
     """Process a batch of sentences and add them to Anki.
 
     Args:
@@ -1049,18 +1078,27 @@ def process_batch(
     if settings.debug:
         logging.basicConfig(level=logging.DEBUG)
 
-    console = Console()  # Use Rich console
-    success_count = 0
+    results: list[ProcessingResult] = []
 
     for sentence in sentences:
-        process_sentence(
-            sentence,
-            settings,
-        )
-        success_count += 1
+        results.append(process_sentence(sentence, settings))
+
+    summary = ProcessingSummary(
+        succeeded=sum(result.status is ProcessingStatus.SUCCEEDED for result in results),
+        skipped=sum(result.status is ProcessingStatus.SKIPPED for result in results),
+        failed=sum(result.status is ProcessingStatus.FAILED for result in results),
+    )
 
     if verbose:
-        console.print(f"[bold green]Successfully processed {success_count} sentences[/bold green]")
+        console.print(
+            f"[bold green]{summary.succeeded} succeeded[/bold green], "
+            f"[yellow]{summary.skipped} skipped[/yellow], [red]{summary.failed} failed[/red]"
+        )
+
+    if summary.failed:
+        raise SentenceError(f"Failed to process {summary.failed} of {len(results)} sentences")
+
+    return summary
 
 
 def process_srt_file(

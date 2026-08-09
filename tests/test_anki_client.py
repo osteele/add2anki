@@ -18,6 +18,9 @@ def test_anki_client_init() -> None:
     client = AnkiClient(host="example.com", port=1234)
     assert client.url == "http://example.com:1234"
 
+    client = AnkiClient(request_timeout=2.5)
+    assert client.request_timeout == 2.5
+
 
 def test_request_success() -> None:
     """Test successful request to AnkiConnect."""
@@ -35,6 +38,7 @@ def test_request_success() -> None:
         mock_post.assert_called_once_with(
             "http://localhost:8765",
             json={"action": "test_action", "version": 6, "params": {"param1": "value1"}},
+            timeout=10.0,
         )
 
 
@@ -57,6 +61,14 @@ def test_request_connection_error() -> None:
 
         client = AnkiClient()
         with pytest.raises(AnkiConnectError):
+            client._request("test_action")  # type: ignore  # pylint: disable=protected-access
+
+
+def test_request_timeout() -> None:
+    """Test that request timeouts become actionable AnkiConnect errors."""
+    with patch("requests.post", side_effect=requests.exceptions.Timeout("slow response")):
+        client = AnkiClient(request_timeout=2.5)
+        with pytest.raises(AnkiConnectError, match=r"timed out after 2\.5 seconds"):
             client._request("test_action")  # type: ignore  # pylint: disable=protected-access
 
 

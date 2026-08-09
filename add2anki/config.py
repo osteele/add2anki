@@ -2,10 +2,13 @@
 
 import json
 import os
+import tempfile
+import warnings
+from contextlib import suppress
 from pathlib import Path
 from typing import TypedDict
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from add2anki.anki_client import AnkiClient, Model
 
@@ -74,8 +77,8 @@ def load_config() -> Add2ankiConfig:
             with open(config_path, encoding="utf-8") as f:
                 config_data = json.load(f)
             return Add2ankiConfig(**config_data)
-        except (json.JSONDecodeError, ValueError):
-            # If the config file is invalid, return default config
+        except (json.JSONDecodeError, ValidationError) as error:
+            warnings.warn(f"Ignoring invalid configuration at {config_path}: {error}", stacklevel=2)
             return Add2ankiConfig()
     return Add2ankiConfig()
 
@@ -87,8 +90,25 @@ def save_config(config: Add2ankiConfig) -> None:
         config: add2ankiConfig object to save
     """
     config_path = get_config_path()
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config.model_dump(), f, indent=2)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=config_path.parent,
+            prefix=f".{config_path.name}.",
+            delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            json.dump(config.model_dump(), file, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, config_path)
+    finally:
+        if temporary_path is not None and temporary_path.exists() and not temporary_path.is_symlink():
+            with suppress(FileNotFoundError):
+                temporary_path.unlink()
 
 
 def find_matching_field(field_name: str, field_type: str) -> bool:

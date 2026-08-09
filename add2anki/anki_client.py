@@ -64,14 +64,16 @@ class Note:
 class AnkiClient:
     """Client for interacting with the Anki Connect API."""
 
-    def __init__(self, host: str = "localhost", port: int = 8765) -> None:
+    def __init__(self, host: str = "localhost", port: int = 8765, request_timeout: float = 10.0) -> None:
         """Initialize the AnkiClient.
 
         Args:
             host: The host where Anki is running
             port: The port for AnkiConnect
+            request_timeout: Maximum seconds to wait for an AnkiConnect HTTP request.
         """
         self.url = f"http://{host}:{port}"
+        self.request_timeout = request_timeout
 
     def _request(self, action: str, **params: Any) -> Any:
         """Make a request to the AnkiConnect API.
@@ -91,7 +93,7 @@ class AnkiClient:
         """
         request_data = {"action": action, "version": 6, "params": params}
         try:
-            response = requests.post(self.url, json=request_data)
+            response = requests.post(self.url, json=request_data, timeout=self.request_timeout)
             response.raise_for_status()
             result = response.json()
 
@@ -118,6 +120,8 @@ class AnkiClient:
                     raise AnkiConnectError(f"AnkiConnect error: {error_message}")
 
             return result["result"]
+        except requests.exceptions.Timeout as err:
+            raise AnkiConnectError(f"AnkiConnect request timed out after {self.request_timeout:g} seconds.") from err
         except requests.exceptions.ConnectionError as err:
             raise AnkiConnectError(
                 "Could not connect to Anki. Please make sure Anki is running and the AnkiConnect plugin is installed."

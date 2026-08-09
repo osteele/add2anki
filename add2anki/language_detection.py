@@ -1,18 +1,19 @@
-"""Language detection and processing for add2anki."""
+"""Language detection and language-code handling for add2anki."""
 
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import cast
 
+import fast_langdetect
 import langcodes
-from contextual_langdetect import contextual_detect
 
 from add2anki.exceptions import LanguageDetectionError
-from add2anki.translation import TranslationService
 
 
 # Type aliases
 class LanguageCode(str):
-    """A two-or three-letter ISO 639-1 language code."""
+    """A two- or three-letter ISO 639 language code."""
 
     def __new__(cls, code: str) -> "LanguageCode":
         """Create a new Language instance with validation."""
@@ -46,7 +47,117 @@ class LanguageCode(str):
         return f"LanguageCode('{self}')"
 
 
-TranslationCallback = Callable[[str, str, str], None]
+DetectionCandidate = Mapping[str, str | float]
+DetectionFunction = Callable[[str], Sequence[DetectionCandidate]]
+BatchLanguageDetector = Callable[[Sequence[str], Sequence[LanguageCode] | None], list[LanguageCode | None]]
+
+CONFIDENCE_THRESHOLD = 0.7
+
+
+def _default_detector(text: str) -> Sequence[DetectionCandidate]:
+    """Return the five strongest language candidates from the bundled lightweight model."""
+    return cast(Sequence[DetectionCandidate], fast_langdetect.detect(text, model="lite", k=5))
+
+
+def _normalize_candidate(candidate: DetectionCandidate) -> tuple[LanguageCode, float] | None:
+    raw_language = candidate.get("lang")
+    if not isinstance(raw_language, str):
+        return None
+
+    normalized = raw_language.lower().replace("_", "-").split("-", maxsplit=1)[0]
+    try:
+        language = LanguageCode(normalized)
+        score = float(candidate.get("score", 0.0))
+    except (TypeError, ValueError):
+        return None
+    return language, score
+
+
+def _contains_kana(text: str) -> bool:
+    return any(0x3040 <= ord(character) <= 0x30FF for character in text)
+
+
+def detect_languages(
+    sentences: Sequence[str],
+    expected_languages: Sequence[LanguageCode] | None = None,
+    candidate_detector: DetectionFunction | None = None,
+) -> list[LanguageCode | None]:
+    """Detect one language per sentence, using document context to resolve uncertain results.
+
+    Args:
+        sentences: Texts to classify.
+        expected_languages: Languages to prefer when they appear among the detector candidates.
+        candidate_detector: Injectable low-level detector used by tests and alternate backends.
+
+    Returns:
+        A result for every input sentence. Empty or unclassifiable sentences produce ``None``.
+    """
+    detect_candidates = candidate_detector or _default_detector
+    expected = set(expected_languages or [])
+    analyses: list[tuple[str, list[tuple[LanguageCode, float]]]] = []
+
+    for sentence in sentences:
+        if not sentence.strip():
+            analyses.append((sentence, []))
+            continue
+        try:
+            candidates = [
+                normalized
+                for candidate in detect_candidates(sentence)
+                if (normalized := _normalize_candidate(candidate)) is not None
+            ]
+        except (fast_langdetect.FastLangdetectError, MemoryError, OSError, ValueError) as error:
+            raise LanguageDetectionError(f"Could not detect the language of {sentence!r}: {error}") from error
+        analyses.append((sentence, candidates))
+
+    initial_results: list[tuple[LanguageCode, float] | None] = []
+    for _, candidates in analyses:
+        preferred = [candidate for candidate in candidates if candidate[0] in expected]
+        result = candidates[0] if candidates else None
+        if result is not None and preferred:
+            hinted_result = preferred[0]
+            if result[1] < CONFIDENCE_THRESHOLD or hinted_result[1] >= result[1] * 0.8:
+                result = hinted_result
+        initial_results.append(result)
+
+    confident_counts = Counter(
+        language
+        for result in initial_results
+        if result is not None
+        for language, score in [result]
+        if score >= CONFIDENCE_THRESHOLD
+    )
+    primary_languages = expected or set(confident_counts)
+
+    detected: list[LanguageCode | None] = []
+    for (sentence, candidates), result in zip(analyses, initial_results, strict=True):
+        if result is None:
+            detected.append(None)
+            continue
+
+        language, score = result
+        if score < CONFIDENCE_THRESHOLD and primary_languages:
+            if language in {"ja", "wuu"} and LanguageCode("zh") in primary_languages and not _contains_kana(sentence):
+                language = LanguageCode("zh")
+            else:
+                contextual_candidates = [candidate for candidate in candidates if candidate[0] in primary_languages]
+                if contextual_candidates:
+                    language = contextual_candidates[0][0]
+        detected.append(language)
+
+    return detected
+
+
+def detect_language(
+    text: str,
+    hint: LanguageCode | None = None,
+    candidate_detector: DetectionFunction | None = None,
+) -> LanguageCode:
+    """Detect a single language, optionally preferring a contextual hint."""
+    results = detect_languages([text], [hint] if hint else None, candidate_detector)
+    if not results[0]:
+        raise LanguageDetectionError(f"Could not detect the language of {text!r}")
+    return results[0]
 
 
 @dataclass
@@ -56,8 +167,8 @@ class LanguageState:
     detected_language: LanguageCode | None = None
     language_history: dict[LanguageCode, int] | None = None
     primary_languages: list[LanguageCode] | None = None
-    last_source_lang: str | None = None
-    last_target_lang: str | None = None
+    last_source_lang: LanguageCode | None = None
+    last_target_lang: LanguageCode | None = None
 
     def __post_init__(self) -> None:
         """Initialize language history."""
@@ -85,173 +196,6 @@ class LanguageState:
             self.primary_languages = [lang for lang, count in self.language_history.items() if count >= threshold]
 
 
-def process_sentence(
-    sentence: str,
-    target_lang: LanguageCode,
-    translation_service: TranslationService,
-    state: LanguageState | None = None,
-    source_lang: LanguageCode | None = None,
-    on_translation: TranslationCallback | None = None,
-) -> None:
-    """Process a single sentence, detecting its language and translating if needed.
-
-    Args:
-        sentence: The sentence to process.
-        target_lang: The target language to translate to.
-        translation_service: The translation service to use.
-        state: Optional language state for REPL mode.
-        source_lang: Optional explicit source language.
-        on_translation: Optional callback for translation results.
-
-    Raises:
-        LanguageDetectionError: If language detection fails or is ambiguous and cannot be resolved.
-    """
-    # Skip empty sentences
-    if not sentence.strip():
-        return
-
-    # If source language is explicitly specified, use it
-    if source_lang:
-        # Skip if the sentence is already in target language
-        if source_lang == target_lang:
-            return
-
-        # Get expected languages list (to verify source_lang)
-        expected_langs = [str(source_lang)]
-        detected_langs = contextual_detect([sentence], languages=expected_langs)
-
-        if not detected_langs or not detected_langs[0]:
-            raise LanguageDetectionError(f"No language detected for: {sentence}")
-
-        detected_lang = LanguageCode(detected_langs[0])
-
-        # Verify detected language matches specified source language
-        if detected_lang != source_lang:
-            raise LanguageDetectionError(
-                f"Sentence appears to be in {detected_lang} instead of specified source language {source_lang}"
-            )
-
-        # Translate from source to target
-        result = translation_service.translate(sentence, style="conversational")
-        if on_translation:
-            on_translation(sentence, result.hanzi, result.pinyin)
-        return
-
-    # Handle context from state for improved detection
-    expected_langs = None
-    if state and state.primary_languages:
-        expected_langs = [str(lang) for lang in state.primary_languages]
-
-    # Detect language with context hints if available
-    detected_langs = contextual_detect([sentence], languages=expected_langs)
-
-    if not detected_langs or not detected_langs[0]:
-        # If detection failed but we have state context, use that
-        if state and state.detected_language:
-            detected_lang = state.detected_language
-        else:
-            raise LanguageDetectionError(f"Failed to detect language for: {sentence}")
-    else:
-        detected_lang = LanguageCode(detected_langs[0])
-
-    # Handle very short text (which may be ambiguous)
-    is_ambiguous = len(sentence) < 6  # Short texts are considered potentially ambiguous
-
-    # If text is potentially ambiguous but we have state context, use it
-    if is_ambiguous and state and state.detected_language and not expected_langs:
-        # Try again with expected languages hint based on state
-        expected_langs = [str(lang) for lang in state.primary_languages] if state.primary_languages else []
-        if state.detected_language:
-            expected_langs.append(str(state.detected_language))
-
-        if expected_langs:
-            better_langs = contextual_detect([sentence], languages=expected_langs)
-            if better_langs and better_langs[0]:
-                detected_lang = LanguageCode(better_langs[0])
-
-    # If ambiguous and no context available, warn the user
-    if is_ambiguous and not state:
-        # We'll continue with the detected language, but warn user they might want to use source_lang
-        # This is a softer approach than raising an error
-        print(f"Warning: '{sentence}' is short and language detection may be ambiguous.")
-
-    # Skip if the sentence is already in target language
-    if detected_lang == target_lang:
-        return
-
-    # Record this detection in state for future context (REPL mode)
-    if state and not is_ambiguous:
-        state.record_language(detected_lang)
-
-    # Translate using the detected language
-    result = translation_service.translate(sentence, style="conversational")
-    if on_translation:
-        on_translation(sentence, result.hanzi, result.pinyin)
-
-
-def process_batch(
-    sentences: Sequence[str],
-    target_lang: LanguageCode,
-    translation_service: TranslationService,
-    source_lang: LanguageCode | None = None,
-    on_translation: TranslationCallback | None = None,
-) -> None:
-    """Process a batch of sentences, detecting languages and translating if needed.
-
-    Args:
-        sentences: The sentences to process.
-        target_lang: The target language to translate to.
-        translation_service: The translation service to use.
-        source_lang: Optional explicit source language.
-        on_translation: Optional callback for translation results.
-
-    Raises:
-        LanguageDetectionError: If language detection fails or is ambiguous and cannot be resolved.
-    """
-    # Filter out empty sentences
-    valid_sentences = [s for s in sentences if s.strip()]
-    if not valid_sentences:
-        return
-
-    # When source language is explicitly specified, process each sentence individually
-    if source_lang:
-        for sentence in valid_sentences:
-            process_sentence(
-                sentence,
-                target_lang=target_lang,
-                translation_service=translation_service,
-                source_lang=source_lang,
-                on_translation=on_translation,
-            )
-        return
-
-    # No explicit source language - use contextual_langdetect for batch processing
-    # The package automatically handles context-aware detection
-    detected_languages = contextual_detect(valid_sentences)
-
-    if len(detected_languages) != len(valid_sentences):
-        raise LanguageDetectionError(
-            "Language detection failed: Number of results doesn't match number of input sentences"
-        )
-
-    # Process each sentence with its detected language
-    for sentence, language in zip(valid_sentences, detected_languages, strict=False):
-        # Skip sentences where language could not be detected
-        if not language:
-            continue
-
-        detected_lang = LanguageCode(language)
-
-        # Skip if the sentence is already in target language
-        if detected_lang == target_lang:
-            continue
-
-        # Translate using the detected language
-        result = translation_service.translate(sentence, style="conversational")
-        if on_translation:
-            on_translation(sentence, result.hanzi, result.pinyin)
-
-
 def get_system_language() -> LanguageCode:
     """Get the system language."""
     return LanguageCode("en")
@@ -261,6 +205,7 @@ def infer_languages(
     source_lang: LanguageCode | None,
     target_lang: LanguageCode | None,
     sentences: Sequence[str],
+    detector: BatchLanguageDetector | None = None,
 ) -> tuple[LanguageCode, LanguageCode]:
     if source_lang and target_lang:
         if source_lang == target_lang:
@@ -269,7 +214,8 @@ def infer_languages(
 
     resolved_source = source_lang
     if resolved_source is None:
-        detections = [LanguageCode(lang) for lang in contextual_detect(sentences) if lang]
+        detection_function = detector or (lambda texts, expected: detect_languages(texts, expected))
+        detections = [language for language in detection_function(sentences, None) if language]
         if not detections:
             raise LanguageDetectionError("No language detections found")
 
