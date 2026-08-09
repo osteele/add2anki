@@ -3,10 +3,10 @@
 from collections.abc import Sequence
 
 import pytest
+from contextual_langdetect import ContextualDetectionResult
 
 from add2anki.exceptions import LanguageDetectionError
 from add2anki.language_detection import (
-    DetectionCandidate,
     LanguageCode,
     LanguageState,
     detect_language,
@@ -15,13 +15,44 @@ from add2anki.language_detection import (
 )
 
 
-def candidate_detector(results: dict[str, Sequence[DetectionCandidate]]):
-    """Build a deterministic low-level detector for tests."""
+def detection_result(
+    text: str,
+    raw_language: str,
+    raw_confidence: float,
+    *,
+    language: str | None = None,
+    probabilities: dict[str, float] | None = None,
+) -> ContextualDetectionResult:
+    """Build a deterministic contextual-langdetect result."""
+    final_language = language or raw_language
+    language_probabilities = probabilities or {raw_language: raw_confidence}
+    confidence = language_probabilities.get(final_language, raw_confidence)
+    return ContextualDetectionResult(
+        text=text,
+        raw_language=raw_language,
+        language=final_language,
+        raw_confidence=raw_confidence,
+        confidence=confidence,
+        raw_is_ambiguous=raw_confidence < 0.7,
+        is_ambiguous=confidence < 0.7,
+        raw_probabilities=language_probabilities,
+        probabilities=language_probabilities,
+    )
 
-    def detect(text: str) -> Sequence[DetectionCandidate]:
-        return results[text]
 
-    return detect
+def install_detector(
+    monkeypatch: pytest.MonkeyPatch,
+    results: dict[str, ContextualDetectionResult],
+) -> None:
+    """Install deterministic detailed detection results."""
+
+    def detect(
+        sentences: Sequence[str],
+        _languages: Sequence[str] | None = None,
+    ) -> list[ContextualDetectionResult]:
+        return [results[sentence] for sentence in sentences]
+
+    monkeypatch.setattr("add2anki.language_detection.contextual_detect_detailed", detect)
 
 
 def test_language_validation() -> None:
@@ -47,43 +78,50 @@ def test_language_state_record_language() -> None:
     assert set(state.primary_languages) == {LanguageCode("en"), LanguageCode("zh")}
 
 
-def test_detect_languages_uses_injected_detector() -> None:
-    detector = candidate_detector(
+def test_detect_languages_uses_contextual_detector(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_detector(
+        monkeypatch,
         {
-            "Hello": [{"lang": "en", "score": 0.98}],
-            "你好": [{"lang": "zh-CN", "score": 0.99}],
-            "": [],
-        }
+            "Hello": detection_result("Hello", "en", 0.98),
+            "你好": detection_result("你好", "zh-CN", 0.99),
+        },
     )
 
-    assert detect_languages(["Hello", "你好", ""], candidate_detector=detector) == [
+    assert detect_languages(["Hello", "你好", ""]) == [
         LanguageCode("en"),
         LanguageCode("zh"),
         None,
     ]
 
 
-def test_detect_language_prefers_hint_among_candidates() -> None:
-    detector = candidate_detector({"短": [{"lang": "ja", "score": 0.45}, {"lang": "zh", "score": 0.4}]})
-
-    assert detect_language("短", LanguageCode("zh"), detector) == LanguageCode("zh")
-
-
-def test_detect_language_does_not_override_confident_result_with_hint() -> None:
-    detector = candidate_detector({"你好世界": [{"lang": "zh", "score": 0.98}, {"lang": "en", "score": 0.01}]})
-
-    assert detect_language("你好世界", LanguageCode("en"), detector) == LanguageCode("zh")
-
-
-def test_detect_languages_uses_context_for_ambiguous_han_text() -> None:
-    detector = candidate_detector(
-        {
-            "你好世界": [{"lang": "zh", "score": 0.99}],
-            "短": [{"lang": "ja", "score": 0.45}, {"lang": "zh", "score": 0.4}],
-        }
+def test_detect_language_prefers_hint_among_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_detector(
+        monkeypatch,
+        {"短": detection_result("短", "ja", 0.45, probabilities={"ja": 0.45, "zh": 0.4})},
     )
 
-    assert detect_languages(["你好世界", "短"], candidate_detector=detector) == [
+    assert detect_language("短", LanguageCode("zh")) == LanguageCode("zh")
+
+
+def test_detect_language_does_not_override_confident_result_with_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_detector(
+        monkeypatch,
+        {"你好世界": detection_result("你好世界", "zh", 0.98, probabilities={"zh": 0.98, "en": 0.01})},
+    )
+
+    assert detect_language("你好世界", LanguageCode("en")) == LanguageCode("zh")
+
+
+def test_detect_languages_uses_context_for_ambiguous_han_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_detector(
+        monkeypatch,
+        {
+            "你好世界": detection_result("你好世界", "zh", 0.99),
+            "短": detection_result("短", "ja", 0.45, language="zh", probabilities={"ja": 0.45, "zh": 0.4}),
+        },
+    )
+
+    assert detect_languages(["你好世界", "短"]) == [
         LanguageCode("zh"),
         LanguageCode("zh"),
     ]
@@ -91,11 +129,11 @@ def test_detect_languages_uses_context_for_ambiguous_han_text() -> None:
 
 def test_detect_language_rejects_empty_text() -> None:
     with pytest.raises(LanguageDetectionError):
-        detect_language("", candidate_detector=lambda _: [])
+        detect_language("")
 
 
 def test_default_detector_smoke() -> None:
-    """Exercise the installed fast-langdetect API and bundled model."""
+    """Exercise the installed contextual-langdetect API and bundled model."""
     assert detect_language("This is an English sentence used for language detection.") == LanguageCode("en")
     assert detect_language("这是一个用于语言识别的中文句子。") == LanguageCode("zh")
 

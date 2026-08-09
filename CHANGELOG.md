@@ -3,10 +3,13 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-08-09
 ### Added
 - `--version` command-line option to display the current version (`add2anki --version`)
 
 ### Changed
+- Replaced the copied language-detection implementation with contextual-langdetect 0.3
 - Refactored deck and note type selection into reusable helper functions
 - Improved table display for deck and note type selection with visual highlighting of defaults
 

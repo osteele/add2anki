@@ -4,12 +4,12 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "add2anki"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
+    { name = "contextual-langdetect" },
     { name = "elevenlabs" },
-    { name = "fast-langdetect" },
     { name = "langcodes", extra = ["data"] },
     { name = "openai" },
     { name = "pydantic" },
@@ -28,8 +28,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.1.7" },
+    { name = "contextual-langdetect", specifier = ">=0.3.0,<0.4" },
     { name = "elevenlabs", specifier = ">=0.2.26" },
-    { name = "fast-langdetect", specifier = ">=1.0.1" },
     { name = "langcodes", extras = ["data"], specifier = ">=3.5.0" },
     { name = "openai", specifier = ">=1.68.2" },
     { name = "pydantic", specifier = ">=2.10.6" },
@@ -190,6 +190,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8c/55/ba79756cb90c8d69d599d57785398ac87bba7b19c80e87f4e8a562197c93/colorlog-6.12.0.tar.gz", hash = "sha256:2a7924c1dadf18b22a0eb8b06d1c7b01d5341707ec1641eb6fcc4fde0c3e8e5f", size = 18151 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d4/19/0b6647bf5e331521e55d2b63bfbdc210bd9cd605189273f03614a05f702d/colorlog-6.12.0-py3-none-any.whl", hash = "sha256:30d392604e9110045a2c2aeefc27d7a017abbab63f3a8aee594eac0801df784e", size = 12239 },
+]
+
+[[package]]
+name = "contextual-langdetect"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fast-langdetect" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4d/69/2ddef2cf5fe549ce659e8a70821e473d470661c0fb923f54093d645fe5ec/contextual_langdetect-0.3.0.tar.gz", hash = "sha256:3f67855d84415f39ab679c63a273dc813df5fdb5b3989a17edebfe870579e55a", size = 55912 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4f/f3/d398572bb92097beb86b666b2912dd43ab04ff9ee61c729f435a0c20a848/contextual_langdetect-0.3.0-py3-none-any.whl", hash = "sha256:4316cf8657f714099ce05fd8552c813c77fb3e8ff06bc6d491ec4f1317dc9beb", size = 9192 },
 ]
 
 [[package]]

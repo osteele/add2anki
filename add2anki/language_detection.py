@@ -1,12 +1,10 @@
 """Language detection and language-code handling for add2anki."""
 
-from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import cast
 
-import fast_langdetect
 import langcodes
+from contextual_langdetect import ContextualLangDetectError, contextual_detect_detailed
 
 from add2anki.exceptions import LanguageDetectionError
 
@@ -47,102 +45,52 @@ class LanguageCode(str):
         return f"LanguageCode('{self}')"
 
 
-DetectionCandidate = Mapping[str, str | float]
-DetectionFunction = Callable[[str], Sequence[DetectionCandidate]]
 BatchLanguageDetector = Callable[[Sequence[str], Sequence[LanguageCode] | None], list[LanguageCode | None]]
 
-CONFIDENCE_THRESHOLD = 0.7
 
-
-def _default_detector(text: str) -> Sequence[DetectionCandidate]:
-    """Return the five strongest language candidates from the bundled lightweight model."""
-    return cast(Sequence[DetectionCandidate], fast_langdetect.detect(text, model="lite", k=5))
-
-
-def _normalize_candidate(candidate: DetectionCandidate) -> tuple[LanguageCode, float] | None:
-    raw_language = candidate.get("lang")
-    if not isinstance(raw_language, str):
-        return None
-
-    normalized = raw_language.lower().replace("_", "-").split("-", maxsplit=1)[0]
-    try:
-        language = LanguageCode(normalized)
-        score = float(candidate.get("score", 0.0))
-    except (TypeError, ValueError):
-        return None
-    return language, score
-
-
-def _contains_kana(text: str) -> bool:
-    return any(0x3040 <= ord(character) <= 0x30FF for character in text)
+def _normalize_language(language: str) -> LanguageCode:
+    normalized = language.lower().replace("_", "-").split("-", maxsplit=1)[0]
+    return LanguageCode(normalized)
 
 
 def detect_languages(
     sentences: Sequence[str],
     expected_languages: Sequence[LanguageCode] | None = None,
-    candidate_detector: DetectionFunction | None = None,
 ) -> list[LanguageCode | None]:
     """Detect one language per sentence, using document context to resolve uncertain results.
 
     Args:
         sentences: Texts to classify.
         expected_languages: Languages to prefer when they appear among the detector candidates.
-        candidate_detector: Injectable low-level detector used by tests and alternate backends.
 
     Returns:
         A result for every input sentence. Empty or unclassifiable sentences produce ``None``.
     """
-    detect_candidates = candidate_detector or _default_detector
-    expected = set(expected_languages or [])
-    analyses: list[tuple[str, list[tuple[LanguageCode, float]]]] = []
+    nonempty_sentences = [sentence for sentence in sentences if sentence.strip()]
+    if not nonempty_sentences:
+        return [None for _ in sentences]
 
+    expected = list(dict.fromkeys(expected_languages or []))
+    library_preferences = expected if len(expected) != 1 else None
+    try:
+        details = contextual_detect_detailed(nonempty_sentences, library_preferences)
+    except (ContextualLangDetectError, ValueError) as error:
+        raise LanguageDetectionError(f"Could not detect sentence languages: {error}") from error
+
+    detail_iterator = iter(details)
+    detected: list[LanguageCode | None] = []
     for sentence in sentences:
         if not sentence.strip():
-            analyses.append((sentence, []))
-            continue
-        try:
-            candidates = [
-                normalized
-                for candidate in detect_candidates(sentence)
-                if (normalized := _normalize_candidate(candidate)) is not None
-            ]
-        except (fast_langdetect.FastLangdetectError, MemoryError, OSError, ValueError) as error:
-            raise LanguageDetectionError(f"Could not detect the language of {sentence!r}: {error}") from error
-        analyses.append((sentence, candidates))
-
-    initial_results: list[tuple[LanguageCode, float] | None] = []
-    for _, candidates in analyses:
-        preferred = [candidate for candidate in candidates if candidate[0] in expected]
-        result = candidates[0] if candidates else None
-        if result is not None and preferred:
-            hinted_result = preferred[0]
-            if result[1] < CONFIDENCE_THRESHOLD or hinted_result[1] >= result[1] * 0.8:
-                result = hinted_result
-        initial_results.append(result)
-
-    confident_counts = Counter(
-        language
-        for result in initial_results
-        if result is not None
-        for language, score in [result]
-        if score >= CONFIDENCE_THRESHOLD
-    )
-    primary_languages = expected or set(confident_counts)
-
-    detected: list[LanguageCode | None] = []
-    for (sentence, candidates), result in zip(analyses, initial_results, strict=True):
-        if result is None:
             detected.append(None)
             continue
 
-        language, score = result
-        if score < CONFIDENCE_THRESHOLD and primary_languages:
-            if language in {"ja", "wuu"} and LanguageCode("zh") in primary_languages and not _contains_kana(sentence):
-                language = LanguageCode("zh")
-            else:
-                contextual_candidates = [candidate for candidate in candidates if candidate[0] in primary_languages]
-                if contextual_candidates:
-                    language = contextual_candidates[0][0]
+        detail = next(detail_iterator)
+        language = _normalize_language(detail.language)
+        if len(expected) == 1:
+            hint = expected[0]
+            hint_score = detail.raw_probabilities.get(hint, 0.0)
+            if hint_score > 0 and (detail.raw_is_ambiguous or hint_score >= detail.raw_confidence * 0.8):
+                language = hint
         detected.append(language)
 
     return detected
@@ -151,10 +99,9 @@ def detect_languages(
 def detect_language(
     text: str,
     hint: LanguageCode | None = None,
-    candidate_detector: DetectionFunction | None = None,
 ) -> LanguageCode:
     """Detect a single language, optionally preferring a contextual hint."""
-    results = detect_languages([text], [hint] if hint else None, candidate_detector)
+    results = detect_languages([text], [hint] if hint else None)
     if not results[0]:
         raise LanguageDetectionError(f"Could not detect the language of {text!r}")
     return results[0]

@@ -1,6 +1,6 @@
 [project]
 name = "add2anki"
-version = "0.1.2"
+version = "0.2.0"
 description = "CLI tool to add language learning cards to Anki"
 authors = [{ name = "Oliver Steele", email = "steele@osteele.com" }]
 readme = "README.md"
@@ -13,7 +13,7 @@ dependencies = [
     "openai>=1.68.2",
     "elevenlabs>=0.2.26",
     "requests>=2.31.0",
-    "fast-langdetect>=1.0.1",
+    "contextual-langdetect>=0.3.0,<0.4",
     "langcodes[data]>=3.5.0",
 ]
 
