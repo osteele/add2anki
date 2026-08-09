@@ -6,7 +6,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import elevenlabs.client
 
@@ -191,8 +191,7 @@ class ElevenLabsAudioService(AudioGenerationService):
             audio_bytes = b"".join(audio) if hasattr(audio, "__iter__") and not isinstance(audio, bytes) else audio
 
             with open(audio_file_path, "wb") as file:
-                # Cast to bytes to ensure type safety
-                file.write(cast(bytes, audio_bytes))
+                file.write(audio_bytes)
 
             return str(audio_file_path)
 

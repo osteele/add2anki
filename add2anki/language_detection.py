@@ -23,6 +23,8 @@ class LanguageCode(str):
     @staticmethod
     def from_name(language_name: str) -> "LanguageCode":
         lang = langcodes.find(language_name)
+        if lang.language is None:
+            raise LookupError(f"No language code found for: {language_name}")
         return LanguageCode(lang.language)
 
     @staticmethod

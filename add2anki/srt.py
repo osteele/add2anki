@@ -11,8 +11,7 @@ from add2anki.exceptions import Add2ankiError
 class SrtEntry(NamedTuple):
     """Represents a subtitle entry from an SRT file."""
 
-    # This is intentionally named to match what's in the SRT file, ignoring the tuple.index warning
-    index: int  # type: ignore
+    index: int
     start_time: str
     end_time: str
     text: str
