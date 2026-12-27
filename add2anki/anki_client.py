@@ -240,6 +240,40 @@ class AnkiClient:
             audio=audio,
         )
 
+    def _find_anki_executable(self, system: str) -> str | None:
+        """Locate the Anki executable for the given platform."""
+        import os
+        import shutil
+
+        if system == "Darwin":
+            which_anki = shutil.which("anki")
+            if which_anki:
+                return which_anki
+            anki_app = "/Applications/Anki.app"
+            return anki_app if os.path.exists(anki_app) else None
+
+        if system == "Linux":
+            return shutil.which("anki")
+
+        if system == "Windows":
+            for candidate in ("anki", "anki.exe"):
+                found = shutil.which(candidate)
+                if found:
+                    return found
+            for env_var, rel_path in (
+                ("LOCALAPPDATA", os.path.join("Programs", "Anki", "anki.exe")),
+                ("ProgramFiles", os.path.join("Anki", "anki.exe")),
+                ("ProgramFiles(x86)", os.path.join("Anki", "anki.exe")),
+            ):
+                base_dir = os.environ.get(env_var)
+                if base_dir:
+                    exe_path = os.path.join(base_dir, rel_path)
+                    if os.path.isfile(exe_path):
+                        return exe_path
+            return None
+
+        return None
+
     def check_anki_status(self) -> tuple[bool, str]:
         """Check if Anki is running and AnkiConnect is available.
 
@@ -251,21 +285,10 @@ class AnkiClient:
             return True, f"Connected to AnkiConnect (version {version})"
         except AnkiConnectError as e:
             if "Could not connect" in str(e):
-                # Try to determine if Anki is installed
                 import platform
-                import shutil
-                import subprocess
 
                 system = platform.system()
-                anki_installed = False
-
-                if system == "Darwin":  # macOS
-                    anki_path = "/Applications/Anki.app"
-                    anki_installed = shutil.which("anki") is not None or (
-                        subprocess.run(["ls", anki_path], capture_output=True).returncode == 0
-                    )
-                elif system == "Windows" or system == "Linux":
-                    anki_installed = shutil.which("anki") is not None
+                anki_installed = self._find_anki_executable(system) is not None
 
                 if not anki_installed:
                     return False, "Anki does not appear to be installed. Please install Anki first."
@@ -286,7 +309,7 @@ class AnkiClient:
         import platform
 
         system = platform.system()
-        return system == "Darwin"  # Only macOS is supported currently
+        return system in {"Darwin", "Windows", "Linux"}
 
     def launch_anki(self, timeout: int = 30) -> tuple[bool, str]:
         """Launch Anki and wait for AnkiConnect to become available.
@@ -301,20 +324,50 @@ class AnkiClient:
         import subprocess
         import time
 
+        # Return immediately if AnkiConnect is already reachable.
+        try:
+            version = self.version()
+            return True, f"Connected to AnkiConnect (version {version})"
+        except AnkiConnectError:
+            pass
+
         system = platform.system()
-        # Check if background launch is supported on this platform
         if not self.is_background_launch_supported():
-            issues_message = (
-                "Background launch is not supported on {system}. See docs/issues/background-launch.md for status."
-            )
-            return False, issues_message.format(system=system)
+            return False, f"Background launch is not supported on {system}."
 
         try:
-            # Only macOS is supported for now
             if system == "Darwin":  # macOS
                 subprocess.Popen(["open", "--background", "-a", "Anki"])
+            elif system == "Linux":
+                anki_cmd = self._find_anki_executable("Linux") or "anki"
+                subprocess.Popen(
+                    [anki_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            elif system == "Windows":
+                anki_cmd = self._find_anki_executable("Windows") or "anki.exe"
+                creationflags = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+                startupinfo = None
+                startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+                startf_useshowwindow = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+                if startupinfo_cls is not None and startf_useshowwindow:
+                    startupinfo = startupinfo_cls()
+                    startupinfo.dwFlags |= startf_useshowwindow
+                    startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                subprocess.Popen(
+                    [anki_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                    startupinfo=startupinfo,
+                )
             else:
-                # This should never happen due to the check above, but just in case
                 return False, f"Background launch not implemented for {system}"
 
             # Wait for AnkiConnect to become available
@@ -327,6 +380,8 @@ class AnkiClient:
                     time.sleep(1)  # Wait 1 second before trying again
 
             return False, f"Timeout waiting for AnkiConnect to become available after {timeout} seconds"
+        except FileNotFoundError:
+            return False, "Anki executable not found. Please install Anki and ensure it is available."
         except Exception as e:
             return False, f"Error launching Anki: {e}"
 
