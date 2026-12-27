@@ -1,6 +1,6 @@
 """Tests for the anki_client module."""
 
-import platform
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -108,76 +108,173 @@ def test_check_connection_failure() -> None:
         mock_version.assert_called_once()
 
 
-def test_launch_anki_success() -> None:
-    """Test launch_anki when successful."""
-    # Skip test on unsupported platforms
-    if platform.system() != "Darwin":
-        pytest.skip("Background Anki launch is only supported on macOS")
+@pytest.mark.parametrize(
+    ("system", "expected"),
+    [
+        ("Darwin", True),
+        ("Linux", True),
+        ("Windows", True),
+        ("FreeBSD", False),
+    ],
+)
+def test_is_background_launch_supported(system: str, expected: bool) -> None:
+    """Test platform support check for background launch."""
+    client = AnkiClient()
+    with patch("platform.system", return_value=system):
+        assert client.is_background_launch_supported() is expected
 
+
+def test_launch_anki_already_running() -> None:
+    """Test launch_anki returns immediately when AnkiConnect is already running."""
     with (
         patch("subprocess.Popen") as mock_popen,
-        patch("time.time") as mock_time,
-        patch.object(AnkiClient, "version") as mock_version,
+        patch.object(AnkiClient, "version", return_value=6),
     ):
-        # Mock time.time to simulate waiting
-        mock_time.side_effect = [0, 1, 2, 3]
-        # Mock version to succeed after a few attempts
-        mock_version.side_effect = [AnkiConnectError("Not ready"), AnkiConnectError("Not ready"), 6]
-
         client = AnkiClient()
         result = client.launch_anki(timeout=5)
 
-        assert result[0] is True  # Check status
-        assert "Connected to AnkiConnect" in result[1]  # Check message contains expected text
+        assert result == (True, "Connected to AnkiConnect (version 6)")
+        mock_popen.assert_not_called()
+
+
+def test_launch_anki_darwin_success() -> None:
+    """Test launch_anki on macOS uses open --background."""
+    with (
+        patch("platform.system", return_value="Darwin"),
+        patch("subprocess.Popen") as mock_popen,
+        patch("time.time", side_effect=[0, 1, 2, 3]),
+        patch("time.sleep"),
+        patch.object(
+            AnkiClient,
+            "version",
+            side_effect=[
+                AnkiConnectError("Not running"),
+                AnkiConnectError("Not ready"),
+                AnkiConnectError("Not ready"),
+                6,
+            ],
+        ),
+    ):
+        client = AnkiClient()
+        result = client.launch_anki(timeout=5)
+
+        assert result == (True, "Connected to AnkiConnect (version 6)")
+        mock_popen.assert_called_once_with(["open", "--background", "-a", "Anki"])
+
+
+def test_launch_anki_linux_success() -> None:
+    """Test launch_anki on Linux launches detached with DEVNULL streams."""
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch("shutil.which", return_value="/usr/bin/anki"),
+        patch("subprocess.Popen") as mock_popen,
+        patch("time.time", side_effect=[0, 1, 2]),
+        patch("time.sleep"),
+        patch.object(
+            AnkiClient,
+            "version",
+            side_effect=[
+                AnkiConnectError("Not running"),
+                AnkiConnectError("Not ready"),
+                6,
+            ],
+        ),
+    ):
+        client = AnkiClient()
+        result = client.launch_anki(timeout=5)
+
+        assert result == (True, "Connected to AnkiConnect (version 6)")
+        mock_popen.assert_called_once_with(
+            ["/usr/bin/anki"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def test_launch_anki_windows_uses_install_dir_fallback() -> None:
+    """Test launch_anki on Windows finds Anki under LOCALAPPDATA when not on PATH."""
+    expected_path = "/fake/localappdata/Programs/Anki/anki.exe"
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch("shutil.which", return_value=None),
+        patch.dict("os.environ", {"LOCALAPPDATA": "/fake/localappdata"}, clear=True),
+        patch("os.path.isfile", side_effect=lambda p: p.replace("\\", "/") == expected_path),
+        patch("subprocess.Popen") as mock_popen,
+        patch("time.time", side_effect=[0, 1]),
+        patch("time.sleep"),
+        patch.object(
+            AnkiClient,
+            "version",
+            side_effect=[AnkiConnectError("Not running"), 6],
+        ),
+    ):
+        client = AnkiClient()
+        result = client.launch_anki(timeout=5)
+
+        assert result == (True, "Connected to AnkiConnect (version 6)")
         mock_popen.assert_called_once()
+        args, kwargs = mock_popen.call_args
+        assert args[0][0].replace("\\", "/") == expected_path
+        assert kwargs["stdout"] is subprocess.DEVNULL
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        assert "creationflags" in kwargs
 
 
 def test_launch_anki_timeout() -> None:
     """Test launch_anki when it times out."""
-    # Skip test on unsupported platforms
-    if platform.system() != "Darwin":
-        pytest.skip("Background Anki launch is only supported on macOS")
-
     with (
+        patch("platform.system", return_value="Darwin"),
         patch("subprocess.Popen") as mock_popen,
-        patch("time.time") as mock_time,
-        patch.object(AnkiClient, "version") as mock_version,
+        patch("time.time", side_effect=[0, 1, 2, 3, 4, 5]),
+        patch("time.sleep"),
+        patch.object(AnkiClient, "version", side_effect=AnkiConnectError("Not ready")),
     ):
-        # Mock time.time to simulate waiting
-        mock_time.side_effect = [0, 1, 2, 3, 4, 5]
-        # Mock version to always fail
-        mock_version.side_effect = AnkiConnectError("Not ready")
-
         client = AnkiClient()
         result = client.launch_anki(timeout=5)
 
-        assert result[0] is False  # Check status
-        assert "Timeout waiting for AnkiConnect" in result[1]  # Check message contains expected text
+        assert result[0] is False
+        assert "Timeout waiting for AnkiConnect" in result[1]
         mock_popen.assert_called_once()
+
+
+def test_launch_anki_not_found() -> None:
+    """Test launch_anki returns a clear error when Anki executable is missing."""
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch("shutil.which", return_value=None),
+        patch("subprocess.Popen", side_effect=FileNotFoundError("anki")),
+        patch.object(AnkiClient, "version", side_effect=AnkiConnectError("Not running")),
+    ):
+        client = AnkiClient()
+        result = client.launch_anki()
+
+        assert result == (False, "Anki executable not found. Please install Anki and ensure it is available.")
 
 
 def test_launch_anki_error() -> None:
     """Test launch_anki when there's an error launching Anki."""
-    # Skip test on unsupported platforms
-    if platform.system() != "Darwin":
-        pytest.skip("Background Anki launch is only supported on macOS")
-
-    with patch("subprocess.Popen", side_effect=Exception("Launch error")):
+    with (
+        patch("platform.system", return_value="Darwin"),
+        patch("subprocess.Popen", side_effect=Exception("Launch error")),
+        patch.object(AnkiClient, "version", side_effect=AnkiConnectError("Not running")),
+    ):
         client = AnkiClient()
         result = client.launch_anki()
 
-        assert result[0] is False  # Check status
-        assert "Error launching Anki" in result[1]  # Check message contains expected text
+        assert result[0] is False
+        assert "Error launching Anki" in result[1]
 
 
 def test_launch_anki_unsupported_platform() -> None:
     """Test launch_anki on unsupported platforms."""
-    # Only run this test on non-macOS platforms
-    if platform.system() == "Darwin":
-        pytest.skip("This test is for unsupported platforms only")
+    with (
+        patch("platform.system", return_value="FreeBSD"),
+        patch("subprocess.Popen") as mock_popen,
+        patch.object(AnkiClient, "version", side_effect=AnkiConnectError("Not running")),
+    ):
+        client = AnkiClient()
+        result = client.launch_anki()
 
-    client = AnkiClient()
-    result = client.launch_anki()
-
-    assert result[0] is False  # Check status
-    assert "Background launch is not supported" in result[1] or "Background launch is not yet implemented" in result[1]
+        assert result == (False, "Background launch is not supported on FreeBSD.")
+        mock_popen.assert_not_called()
